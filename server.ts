@@ -152,6 +152,11 @@ interface DmhCacheEntry {
 }
 
 let dmhCache: DmhCacheEntry | null = null;
+let dmhInFlight: Promise<{
+  stations: DmhStationReading[];
+  fetchedAt: string;
+  cached: boolean;
+}> | null = null;
 const DMH_CACHE_TTL_MS = 10 * 60 * 1000;
 
 interface GlofasCacheEntry {
@@ -160,6 +165,37 @@ interface GlofasCacheEntry {
 }
 const glofasCache = new Map<string, GlofasCacheEntry>();
 const GLOFAS_CACHE_TTL_MS = 15 * 60 * 1000;
+
+async function fetchDmhHtmlOnce(timeoutMs: number): Promise<string> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(
+      'https://www.meteorologia.gov.py/nivel-rio/indexconvencional.php',
+      {
+        signal: controller.signal,
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (compatible; MonitorHidricoParaguay/1.0; +https://aep.gov.py)',
+          Accept: 'text/html,application/xhtml+xml',
+        },
+      }
+    );
+    if (!resp.ok) {
+      throw new Error(`El portal DMH respondió HTTP ${resp.status}`);
+    }
+    return await resp.text();
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error(
+        'Tiempo de espera agotado al consultar meteorologia.gov.py'
+      );
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
 
 async function fetchDmhStations(): Promise<{
   stations: DmhStationReading[];
@@ -175,35 +211,245 @@ async function fetchDmhStations(): Promise<{
     };
   }
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 12000);
+  if (dmhInFlight) {
+    return dmhInFlight;
+  }
+
+  dmhInFlight = (async () => {
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const html = await fetchDmhHtmlOnce(attempt === 1 ? 22000 : 28000);
+        const stations = parseDmhHtml(html);
+        if (stations.length === 0) {
+          throw new Error(
+            'No se encontraron filas hidrométricas en el portal DMH'
+          );
+        }
+        const fetchedTs = Date.now();
+        dmhCache = {fetchedAt: fetchedTs, stations};
+        return {
+          stations,
+          fetchedAt: new Date(fetchedTs).toISOString(),
+          cached: false,
+        };
+      } catch (err) {
+        lastError = err;
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 600));
+        }
+      }
+    }
+    throw lastError;
+  })();
+
+  try {
+    return await dmhInFlight;
+  } finally {
+    dmhInFlight = null;
+  }
+}
+
+// Official INE Portal Geoestadístico (datosestadisticos.ine.gov.py) — Censo Nacional 2022
+interface IneDistrictRecord {
+  code: string;
+  deptCode: string;
+  name: string;
+  normName: string;
+  populationTotal: number;
+  occupiedDwellings: number;
+  totalDwellings: number;
+  householdsTotal: number;
+  declaredPersonsPerDwelling: number;
+  personsPerOccupiedDwelling: number;
+  personsPerTotalDwelling: number;
+  occupancyRatePct: number;
+  densityKm2: number | null;
+  officialAreaKm2: number | null;
+  nbiPct: number | null;
+  overcrowdingPct: number | null;
+}
+
+interface IneCatalogCache {
+  fetchedAt: number;
+  records: IneDistrictRecord[];
+}
+
+const INE_DEPT_CODE_BY_NAME: Record<string, string> = {
+  capital: '00',
+  asuncion: '00',
+  concepcion: '01',
+  'san pedro': '02',
+  cordillera: '03',
+  guaira: '04',
+  caaguazu: '05',
+  caazapa: '06',
+  itapua: '07',
+  misiones: '08',
+  paraguari: '09',
+  'alto parana': '10',
+  central: '11',
+  neembucu: '12',
+  amambay: '13',
+  canindeyu: '14',
+  'presidente hayes': '15',
+  boqueron: '16',
+  'alto paraguay': '17',
+};
+
+const INE_DISTRICT_ALIASES: Record<string, string> = {
+  'mariscal estigarribia': 'mariscal jose felix estigarribia',
+  'san pedro': 'san pedro del ycuamandyyu',
+};
+
+let ineCatalogCache: IneCatalogCache | null = null;
+let ineCatalogInFlight: Promise<IneCatalogCache> | null = null;
+const INE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+interface IneIndicatorRow {
+  value: number | null;
+  code_3?: string;
+  path_3?: string;
+}
+
+async function fetchIneIndicatorRows(
+  indicatorId: number
+): Promise<IneIndicatorRow[]> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 16000);
   try {
     const resp = await fetch(
-      'https://www.meteorologia.gov.py/nivel-rio/indexconvencional.php',
+      `https://datosestadisticos.ine.gov.py/api/v1/indicator/${indicatorId}/data?format=json`,
       {
-        signal: controller.signal,
+        signal: ctrl.signal,
         headers: {
-          'User-Agent': 'GEO-Lab-Paraguay-Hydrology/1.0',
-          Accept: 'text/html,application/xhtml+xml',
+          'User-Agent': 'GEO-Lab-Paraguay-Monitor/1.0',
+          Accept: 'application/json',
         },
       }
     );
     if (!resp.ok) {
-      throw new Error(`DMH respondió HTTP ${resp.status}`);
+      throw new Error(`INE API (ind ${indicatorId}) respondió HTTP ${resp.status}`);
     }
-    const html = await resp.text();
-    const stations = parseDmhHtml(html);
-    if (stations.length === 0) {
-      throw new Error('No se encontraron filas hidrométricas en el portal DMH');
-    }
-    dmhCache = {fetchedAt: now, stations};
-    return {
-      stations,
-      fetchedAt: new Date(now).toISOString(),
-      cached: false,
-    };
+    const json = (await resp.json()) as {body?: {data?: IneIndicatorRow[]}};
+    return Array.isArray(json.body?.data) ? json.body.data : [];
   } finally {
-    clearTimeout(timeout);
+    clearTimeout(timer);
+  }
+}
+
+async function loadIneDistrictCatalog(): Promise<IneCatalogCache> {
+  const now = Date.now();
+  if (ineCatalogCache && now - ineCatalogCache.fetchedAt < INE_CACHE_TTL_MS) {
+    return ineCatalogCache;
+  }
+  if (ineCatalogInFlight) {
+    return ineCatalogInFlight;
+  }
+
+  ineCatalogInFlight = (async () => {
+    const [
+      popRows,
+      occDwellRows,
+      totDwellRows,
+      householdsRows,
+      avgPersRows,
+      densityRows,
+      areaRows,
+      overcrowdRows,
+      nbiRows,
+    ] = await Promise.all([
+      fetchIneIndicatorRows(25), // Población total por distrito
+      fetchIneIndicatorRows(27), // Viviendas particulares ocupadas
+      fetchIneIndicatorRows(1138), // Viviendas totales
+      fetchIneIndicatorRows(1122), // Total de hogares particulares
+      fetchIneIndicatorRows(39), // Promedio de personas por viviendas
+      fetchIneIndicatorRows(79), // Densidad poblacional
+      fetchIneIndicatorRows(86), // Superficie en Km2
+      fetchIneIndicatorRows(1095), // Hogares con hacinamiento en porcentaje
+      fetchIneIndicatorRows(570), // % hogares particulares con al menos una NBI
+    ]);
+
+    const toMap = (rows: IneIndicatorRow[]) => {
+      const m = new Map<string, {name: string; value: number}>();
+      for (const r of rows) {
+        const code = String(r.code_3 ?? '').trim();
+        if (!code || typeof r.value !== 'number') continue;
+        m.set(code, {name: String(r.path_3 ?? '').trim(), value: r.value});
+      }
+      return m;
+    };
+
+    const mPop = toMap(popRows);
+    const mOcc = toMap(occDwellRows);
+    const mTot = toMap(totDwellRows);
+    const mHh = toMap(householdsRows);
+    const mAvg = toMap(avgPersRows);
+    const mDen = toMap(densityRows);
+    const mArea = toMap(areaRows);
+    const mOver = toMap(overcrowdRows);
+    const mNbi = toMap(nbiRows);
+
+    const records: IneDistrictRecord[] = [];
+    for (const [code, popEntry] of mPop.entries()) {
+      const populationTotal = Math.round(popEntry.value);
+      const occupiedDwellings = Math.round(mOcc.get(code)?.value ?? 0);
+      const totalDwellings = Math.round(
+        mTot.get(code)?.value ?? occupiedDwellings
+      );
+      const householdsTotal = Math.round(
+        mHh.get(code)?.value ?? occupiedDwellings
+      );
+      const declaredPersonsPerDwelling = mAvg.get(code)?.value ?? 3.5;
+
+      const personsPerOccupiedDwelling =
+        occupiedDwellings > 0
+          ? Number((populationTotal / occupiedDwellings).toFixed(2))
+          : declaredPersonsPerDwelling;
+
+      const personsPerTotalDwelling =
+        totalDwellings > 0
+          ? Number((populationTotal / totalDwellings).toFixed(2))
+          : personsPerOccupiedDwelling;
+
+      const occupancyRatePct =
+        totalDwellings > 0
+          ? Number(((occupiedDwellings / totalDwellings) * 100).toFixed(1))
+          : 100;
+
+      records.push({
+        code,
+        deptCode: code.slice(0, 2),
+        name: popEntry.name,
+        normName: normalizeText(popEntry.name).replace(/[^a-z0-9]+/g, ' ').trim(),
+        populationTotal,
+        occupiedDwellings,
+        totalDwellings,
+        householdsTotal,
+        declaredPersonsPerDwelling,
+        personsPerOccupiedDwelling,
+        personsPerTotalDwelling,
+        occupancyRatePct,
+        densityKm2: mDen.get(code)?.value ?? null,
+        officialAreaKm2: mArea.get(code)?.value ?? null,
+        nbiPct: mNbi.get(code)?.value ?? null,
+        overcrowdingPct: mOver.get(code)?.value ?? null,
+      });
+    }
+
+    if (records.length === 0) {
+      throw new Error('Catálogo INE Censo 2022 vacío');
+    }
+
+    const entry: IneCatalogCache = {fetchedAt: Date.now(), records};
+    ineCatalogCache = entry;
+    return entry;
+  })();
+
+  try {
+    return await ineCatalogInFlight;
+  } finally {
+    ineCatalogInFlight = null;
   }
 }
 
@@ -237,6 +483,75 @@ async function startServer() {
       }
       const message =
         err instanceof Error ? err.message : 'Error al consultar el portal de la DMH';
+      res.status(502).json({error: message});
+    }
+  });
+
+  app.get('/api/ine/district-stats', async (req, res) => {
+    const rawName = typeof req.query.name === 'string' ? req.query.name : '';
+    const rawAlt = typeof req.query.alt === 'string' ? req.query.alt : '';
+    const rawDept =
+      typeof req.query.department === 'string' ? req.query.department : '';
+
+    if (!rawName.trim() && !rawAlt.trim()) {
+      res.status(400).json({error: 'Debe especificar el nombre del distrito'});
+      return;
+    }
+
+    try {
+      const catalog = await loadIneDistrictCatalog();
+      const normName = normalizeText(rawName).replace(/[^a-z0-9]+/g, ' ').trim();
+      const normAlt = normalizeText(rawAlt).replace(/[^a-z0-9]+/g, ' ').trim();
+      const aliasName = INE_DISTRICT_ALIASES[normName] ?? '';
+      const normDept = normalizeText(rawDept).replace(/[^a-z0-9]+/g, ' ').trim();
+      const expectedDeptCode = INE_DEPT_CODE_BY_NAME[normDept];
+
+      const pool = expectedDeptCode
+        ? catalog.records.filter((r) => r.deptCode === expectedDeptCode)
+        : catalog.records;
+      const searchPool = pool.length > 0 ? pool : catalog.records;
+
+      const candidates = [normName, aliasName, normAlt].filter(Boolean);
+      let match = searchPool.find((r) => candidates.includes(r.normName));
+      if (!match) {
+        match = searchPool.find((r) =>
+          candidates.some(
+            (c) =>
+              c.length >= 4 &&
+              (r.normName.includes(c) || c.includes(r.normName))
+          )
+        );
+      }
+
+      if (!match) {
+        res.status(404).json({error: 'Distrito no encontrado en el INE Censo 2022'});
+        return;
+      }
+
+      res.json({
+        source: 'INE Paraguay · Portal Geoestadístico (Censo 2022)',
+        sourceUrl: 'https://portalgeoestad.ine.gov.py/',
+        censusYear: 2022,
+        districtCode: match.code,
+        districtNameIne: match.name,
+        populationTotal: match.populationTotal,
+        occupiedDwellings: match.occupiedDwellings,
+        totalDwellings: match.totalDwellings,
+        householdsTotal: match.householdsTotal,
+        declaredPersonsPerDwelling: match.declaredPersonsPerDwelling,
+        personsPerOccupiedDwelling: match.personsPerOccupiedDwelling,
+        personsPerTotalDwelling: match.personsPerTotalDwelling,
+        occupancyRatePct: match.occupancyRatePct,
+        densityKm2: match.densityKm2,
+        officialAreaKm2: match.officialAreaKm2,
+        nbiPct: match.nbiPct,
+        overcrowdingPct: match.overcrowdingPct,
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Error al consultar datos censales del INE';
       res.status(502).json({error: message});
     }
   });
@@ -700,6 +1015,254 @@ async function startServer() {
     }
   });
 
+  // Sentinel-2 L2A STAC search & ESA SCL water tile proxy (November normal flow vs current water)
+  interface S2SceneItemServer {
+    id: string;
+    mgrsTile: string;
+    datetime: string;
+    cloud: number;
+    bbox: [number, number, number, number];
+  }
+
+  interface S2WaterScenesPayload {
+    source: string;
+    novemberDate: string | null;
+    novemberCloudPct: number | null;
+    novemberItems: S2SceneItemServer[];
+    currentDate: string | null;
+    currentCloudPct: number | null;
+    currentItems: S2SceneItemServer[];
+  }
+
+  const s2ScenesCache = new Map<
+    string,
+    {fetchedAt: number; payload: S2WaterScenesPayload}
+  >();
+  const S2_SCENES_TTL_MS = 2 * 60 * 60 * 1000;
+
+  const s2SclTileCache = new Map<string, {fetchedAt: number; buf: Buffer}>();
+  const S2_SCL_MAX_TILES = 300;
+
+  async function searchPcSentinel2Scenes(
+    bbox: [number, number, number, number],
+    datetimeRange: string,
+    maxCloud: number,
+    preferLatest: boolean
+  ): Promise<S2SceneItemServer[]> {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 14000);
+    try {
+      const resp = await fetch(
+        'https://planetarycomputer.microsoft.com/api/stac/v1/search',
+        {
+          method: 'POST',
+          signal: ctrl.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': 'GEO-Lab-Paraguay-Monitor/1.0',
+          },
+          body: JSON.stringify({
+            collections: ['sentinel-2-l2a'],
+            bbox,
+            datetime: datetimeRange,
+            limit: 16,
+            query: {'eo:cloud_cover': {lt: maxCloud}},
+          }),
+        }
+      );
+      if (!resp.ok) return [];
+      const json = (await resp.json()) as {
+        features?: Array<{
+          id: string;
+          bbox?: number[];
+          properties?: {
+            datetime?: string;
+            'eo:cloud_cover'?: number;
+            's2:mgrs_tile'?: string;
+          };
+        }>;
+      };
+      const items: S2SceneItemServer[] = (json.features ?? [])
+        .filter((f) => Array.isArray(f.bbox) && f.bbox.length >= 4)
+        .map((f) => {
+          const mgrsMatch = f.id.match(/_T(\d{2}[A-Z]{3})_/);
+          return {
+            id: f.id,
+            mgrsTile:
+              f.properties?.['s2:mgrs_tile'] ?? mgrsMatch?.[1] ?? f.id.slice(0, 12),
+            datetime: f.properties?.datetime ?? '',
+            cloud: Number(f.properties?.['eo:cloud_cover'] ?? 100),
+            bbox: [
+              Number(f.bbox![0]),
+              Number(f.bbox![1]),
+              Number(f.bbox![2]),
+              Number(f.bbox![3]),
+            ],
+          };
+        });
+
+      items.sort((a, b) => {
+        if (preferLatest) {
+          // Prefer low cloud (<10%) first, then latest date
+          const aClear = a.cloud < 10 ? 0 : 1;
+          const bClear = b.cloud < 10 ? 0 : 1;
+          if (aClear !== bClear) return aClear - bClear;
+          return b.datetime.localeCompare(a.datetime);
+        }
+        return a.cloud - b.cloud;
+      });
+
+      // Keep best 1 scene per MGRS tile (up to 4 tiles)
+      const byTile = new Map<string, S2SceneItemServer>();
+      for (const item of items) {
+        if (!byTile.has(item.mgrsTile)) {
+          byTile.set(item.mgrsTile, item);
+        }
+        if (byTile.size >= 4) break;
+      }
+      return Array.from(byTile.values());
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  app.get('/api/geo/s2-scenes', async (req, res) => {
+    const latRaw = Number(req.query.lat);
+    const lonRaw = Number(req.query.lon);
+
+    if (
+      !Number.isFinite(latRaw) ||
+      !Number.isFinite(lonRaw) ||
+      latRaw < -28.5 ||
+      latRaw > -18.5 ||
+      lonRaw < -63.5 ||
+      lonRaw > -53.5
+    ) {
+      res.status(400).json({error: 'Coordenadas fuera de Paraguay'});
+      return;
+    }
+
+    const lat = Number(latRaw.toFixed(2));
+    const lon = Number(lonRaw.toFixed(2));
+    const cacheKey = `${lat},${lon}`;
+    const now = Date.now();
+    const hit = s2ScenesCache.get(cacheKey);
+    if (hit && now - hit.fetchedAt < S2_SCENES_TTL_MS) {
+      res.json(hit.payload);
+      return;
+    }
+
+    const bbox: [number, number, number, number] = [
+      lon - 0.1,
+      lat - 0.1,
+      lon + 0.1,
+      lat + 0.1,
+    ];
+
+    const nowDate = new Date();
+    const currentYear = nowDate.getUTCFullYear();
+    const novRange = `${currentYear}-11-01T00:00:00Z/${currentYear}-11-30T23:59:59Z`;
+    const curStart = new Date(now - 25 * 24 * 60 * 60 * 1000).toISOString();
+    const curRange = `${curStart}/${nowDate.toISOString()}`;
+
+    let [novItems, curItems] = await Promise.all([
+      searchPcSentinel2Scenes(bbox, novRange, 28, false),
+      searchPcSentinel2Scenes(bbox, curRange, 28, true),
+    ]);
+
+    if (novItems.length === 0) {
+      const octNovRange = `${currentYear}-10-15T00:00:00Z/${currentYear}-11-30T23:59:59Z`;
+      novItems = await searchPcSentinel2Scenes(bbox, octNovRange, 55, false);
+    }
+    if (curItems.length === 0) {
+      const widerCurStart = new Date(now - 45 * 24 * 60 * 60 * 1000).toISOString();
+      curItems = await searchPcSentinel2Scenes(
+        bbox,
+        `${widerCurStart}/${nowDate.toISOString()}`,
+        55,
+        true
+      );
+    }
+
+    const payload: S2WaterScenesPayload = {
+      source: 'Copernicus Sentinel-2 L2A (ESA SCL Agua)',
+      novemberDate: novItems[0]?.datetime ? novItems[0].datetime.slice(0, 10) : null,
+      novemberCloudPct:
+        novItems[0] !== undefined ? Number(novItems[0].cloud.toFixed(1)) : null,
+      novemberItems: novItems,
+      currentDate: curItems[0]?.datetime ? curItems[0].datetime.slice(0, 10) : null,
+      currentCloudPct:
+        curItems[0] !== undefined ? Number(curItems[0].cloud.toFixed(1)) : null,
+      currentItems: curItems,
+    };
+
+    s2ScenesCache.set(cacheKey, {fetchedAt: now, payload});
+    res.json(payload);
+  });
+
+  app.get('/api/geo/s2-scl/:z/:x/:y.png', async (req, res) => {
+    const z = Number.parseInt(req.params.z, 10);
+    const x = Number.parseInt(req.params.x, 10);
+    const y = Number.parseInt(req.params.y, 10);
+    const item = typeof req.query.item === 'string' ? req.query.item.trim() : '';
+
+    if (
+      !Number.isInteger(z) ||
+      !Number.isInteger(x) ||
+      !Number.isInteger(y) ||
+      z < 6 ||
+      z > 15 ||
+      x < 0 ||
+      y < 0 ||
+      x >= 1 << z ||
+      y >= 1 << z ||
+      !/^[A-Za-z0-9_-]{10,96}$/.test(item)
+    ) {
+      res.status(400).send('Invalid Sentinel-2 tile request');
+      return;
+    }
+
+    const cacheKey = `${item}:${z}/${x}/${y}`;
+    const hit = s2SclTileCache.get(cacheKey);
+    if (hit) {
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.send(hit.buf);
+      return;
+    }
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 14000);
+    try {
+      const upstreamUrl = `https://planetarycomputer.microsoft.com/api/data/v1/item/tiles/WebMercatorQuad/${z}/${x}/${y}.png?collection=sentinel-2-l2a&item=${encodeURIComponent(
+        item
+      )}&assets=SCL&rescale=0,255`;
+      const upstream = await fetch(upstreamUrl, {
+        signal: ctrl.signal,
+        headers: {'User-Agent': 'GEO-Lab-Paraguay-Monitor/1.0'},
+      });
+      if (!upstream.ok) {
+        res.status(upstream.status).send('Sentinel-2 tile unavailable');
+        return;
+      }
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      if (s2SclTileCache.size >= S2_SCL_MAX_TILES) {
+        const oldestKey = s2SclTileCache.keys().next().value;
+        if (oldestKey) s2SclTileCache.delete(oldestKey);
+      }
+      s2SclTileCache.set(cacheKey, {fetchedAt: Date.now(), buf});
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.send(buf);
+    } catch {
+      res.status(502).send('Upstream Sentinel-2 tile error');
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
   // Real building footprints (OpenStreetMap via Overpass) for Paraguay districts
   interface RealBuildingFootprint {
     id: string;
@@ -718,8 +1281,8 @@ async function startServer() {
   const buildingsCache = new Map<string, BuildingsCacheEntry>();
   const BUILDINGS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
   const OVERPASS_ENDPOINTS = [
+    'https://overpass.openstreetmap.fr/api/interpreter',
     'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
-    'https://overpass.kumi.systems/api/interpreter',
     'https://overpass-api.de/api/interpreter',
   ];
 
@@ -882,6 +1445,922 @@ async function startServer() {
     });
   });
 
+  // --- Geospatial Helpers for Waterways, Crossings & Rainfall ---
+  function haversineKm(
+    lat1: number,
+    lon1: number,
+    lat2: number,
+    lon2: number
+  ): number {
+    const toRad = (deg: number) => (deg * Math.PI) / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
+    const a =
+      Math.sin(dLat / 2) ** 2 +
+      Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+    return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  }
+
+  function pointToSegmentKm(
+    pLat: number,
+    pLon: number,
+    aLat: number,
+    aLon: number,
+    bLat: number,
+    bLon: number
+  ): number {
+    const kx = 100.62;
+    const ky = 110.78;
+    const px = pLon * kx;
+    const py = pLat * ky;
+    const ax = aLon * kx;
+    const ay = aLat * ky;
+    const bx = bLon * kx;
+    const by = bLat * ky;
+    const abx = bx - ax;
+    const aby = by - ay;
+    const lenSq = abx * abx + aby * aby;
+    const t =
+      lenSq > 0
+        ? Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby) / lenSq))
+        : 0;
+    const cx = ax + t * abx;
+    const cy = ay + t * aby;
+    return Math.hypot(px - cx, py - cy);
+  }
+
+  type WaterwayCategory = 'rio' | 'arroyo' | 'riachuelo';
+
+  interface WaterwayFeature {
+    id: string;
+    name: string;
+    category: WaterwayCategory;
+    rawType: string;
+    lengthKm: number;
+    midLat: number;
+    midLon: number;
+    vertices: Array<{lat: number; lon: number}>;
+  }
+
+  interface CrossingSeed {
+    id: string;
+    kind: 'puente-vial' | 'confluencia';
+    title: string;
+    waterwayName: string;
+    waterwayCategory: WaterwayCategory;
+    roadName: string | null;
+    highwayClass: string | null;
+    lat: number;
+    lon: number;
+  }
+
+  interface WaterwaysPayload {
+    source: string;
+    bbox: [number, number, number, number];
+    counts: {
+      rios: number;
+      arroyos: number;
+      riachuelos: number;
+      crucesViales: number;
+      confluencias: number;
+      totalCauces: number;
+      totalSemillas: number;
+    };
+    waterways: WaterwayFeature[];
+    crossings: CrossingSeed[];
+    cached: boolean;
+  }
+
+  const waterwaysCache = new Map<
+    string,
+    {fetchedAt: number; payload: WaterwaysPayload}
+  >();
+  const WATERWAYS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+
+  function classifyWaterway(rawType: string, name: string): WaterwayCategory {
+    if (rawType === 'river') return 'rio';
+    if (
+      rawType === 'canal' ||
+      rawType === 'drain' ||
+      /riachuelo|zanja|brazo|cuneta|desag[uü]e/i.test(name)
+    ) {
+      return 'riachuelo';
+    }
+    return 'arroyo';
+  }
+
+  app.get('/api/geo/waterways', async (req, res) => {
+    const south = Number(req.query.south);
+    const west = Number(req.query.west);
+    const north = Number(req.query.north);
+    const east = Number(req.query.east);
+
+    if (
+      !Number.isFinite(south) ||
+      !Number.isFinite(west) ||
+      !Number.isFinite(north) ||
+      !Number.isFinite(east) ||
+      south >= north ||
+      west >= east ||
+      south < -28.5 ||
+      north > -18.5 ||
+      west < -63.5 ||
+      east > -53.5
+    ) {
+      res.status(400).json({error: 'Bounding box inválido para Paraguay'});
+      return;
+    }
+
+    // Clamp max search radius (~16 km half-span) so Overpass executes rapidly for any district
+    const midLat = (south + north) / 2;
+    const midLon = (west + east) / 2;
+    const halfLat = Math.min(0.145, Math.max(0.035, (north - south) / 2));
+    const halfLon = Math.min(0.145, Math.max(0.035, (east - west) / 2));
+    const qSouth = Number((midLat - halfLat).toFixed(3));
+    const qNorth = Number((midLat + halfLat).toFixed(3));
+    const qWest = Number((midLon - halfLon).toFixed(3));
+    const qEast = Number((midLon + halfLon).toFixed(3));
+
+    const cacheKey = `${qSouth},${qWest},${qNorth},${qEast}`;
+    const now = Date.now();
+    const hit = waterwaysCache.get(cacheKey);
+    if (hit && now - hit.fetchedAt < WATERWAYS_CACHE_TTL_MS) {
+      res.json({...hit.payload, cached: true});
+      return;
+    }
+
+    const query = `[out:json][timeout:14];(way["waterway"~"river|stream|canal|drain"](${qSouth},${qWest},${qNorth},${qEast});way["highway"~"motorway|trunk|primary|secondary|tertiary|residential"]["bridge"](${qSouth},${qWest},${qNorth},${qEast}););out 650 geom;`;
+
+    type OverpassEl = {
+      id: number;
+      tags?: Record<string, string>;
+      geometry?: Array<{lat: number; lon: number}>;
+    };
+
+    let elements: OverpassEl[] | null = null;
+    let lastError = 'No se pudo consultar la red hidrográfica en Overpass';
+
+    for (const endpoint of OVERPASS_ENDPOINTS) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 16000);
+      try {
+        const resp = await fetch(endpoint, {
+          method: 'POST',
+          signal: ctrl.signal,
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+            'User-Agent': 'GEO-Lab-Paraguay-Monitor/1.0',
+          },
+          body: new URLSearchParams({data: query}).toString(),
+        });
+        if (!resp.ok) {
+          lastError = `Overpass HTTP ${resp.status}`;
+          continue;
+        }
+        const text = await resp.text();
+        if (!text.trim().startsWith('{')) {
+          lastError = 'Respuesta no JSON de espejo Overpass';
+          continue;
+        }
+        const json = JSON.parse(text) as {elements?: OverpassEl[]};
+        if (Array.isArray(json.elements)) {
+          elements = json.elements;
+          break;
+        }
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : 'Timeout Overpass';
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    if (!elements) {
+      res.status(502).json({error: lastError});
+      return;
+    }
+
+    const waterways: WaterwayFeature[] = [];
+    const bridges: Array<{
+      id: number;
+      roadName: string;
+      highwayClass: string;
+      pts: Array<{lat: number; lon: number}>;
+      midLat: number;
+      midLon: number;
+    }> = [];
+
+    for (const el of elements) {
+      const geom = el.geometry;
+      const tags = el.tags ?? {};
+      if (!geom || geom.length < 2) continue;
+
+      if (tags.waterway) {
+        const rawType = tags.waterway;
+        const defaultName =
+          rawType === 'river'
+            ? 'Río s/n'
+            : rawType === 'canal' || rawType === 'drain'
+              ? 'Riachuelo / Canal s/n'
+              : 'Arroyo s/n';
+        const name = (tags.name || tags.alt_name || defaultName).trim();
+        const category = classifyWaterway(rawType, name);
+
+        let lengthKm = 0;
+        for (let i = 1; i < geom.length; i++) {
+          lengthKm += haversineKm(
+            geom[i - 1].lat,
+            geom[i - 1].lon,
+            geom[i].lat,
+            geom[i].lon
+          );
+        }
+
+        const step = geom.length > 36 ? Math.ceil(geom.length / 36) : 1;
+        const vertices = geom
+          .filter((_, idx) => idx % step === 0 || idx === geom.length - 1)
+          .map((p) => ({
+            lat: Number(p.lat.toFixed(5)),
+            lon: Number(p.lon.toFixed(5)),
+          }));
+        const midPt = vertices[Math.floor(vertices.length / 2)];
+
+        waterways.push({
+          id: `osm-ww-${el.id}`,
+          name,
+          category,
+          rawType,
+          lengthKm: Number(lengthKm.toFixed(2)),
+          midLat: midPt.lat,
+          midLon: midPt.lon,
+          vertices,
+        });
+      } else if (tags.highway && tags.bridge) {
+        const midPt = geom[Math.floor(geom.length / 2)];
+        const roadName = (
+          tags.name ||
+          tags.ref ||
+          `Puente vial (${tags.highway})`
+        ).trim();
+        bridges.push({
+          id: el.id,
+          roadName,
+          highwayClass: tags.highway,
+          pts: geom,
+          midLat: midPt.lat,
+          midLon: midPt.lon,
+        });
+      }
+    }
+
+    // Derive Crossing Seeds (1. Road bridges over waterways, 2. Waterway confluences)
+    const crossings: CrossingSeed[] = [];
+
+    // 1. Road Bridges over Waterways
+    for (const br of bridges) {
+      let bestWw: WaterwayFeature | null = null;
+      let bestDistKm = 0.095; // 95 m threshold
+
+      for (const ww of waterways) {
+        // Quick bbox check
+        const dMid = haversineKm(br.midLat, br.midLon, ww.midLat, ww.midLon);
+        if (dMid > ww.lengthKm + 0.5) continue;
+
+        for (let i = 1; i < ww.vertices.length; i++) {
+          const d = pointToSegmentKm(
+            br.midLat,
+            br.midLon,
+            ww.vertices[i - 1].lat,
+            ww.vertices[i - 1].lon,
+            ww.vertices[i].lat,
+            ww.vertices[i].lon
+          );
+          if (d < bestDistKm) {
+            bestDistKm = d;
+            bestWw = ww;
+          }
+        }
+      }
+
+      if (bestWw) {
+        const duplicate = crossings.some(
+          (c) =>
+            c.kind === 'puente-vial' &&
+            haversineKm(c.lat, c.lon, br.midLat, br.midLon) < 0.08
+        );
+        if (!duplicate) {
+          crossings.push({
+            id: `seed-bridge-${br.id}`,
+            kind: 'puente-vial',
+            title: `${br.roadName} × ${bestWw.name}`,
+            waterwayName: bestWw.name,
+            waterwayCategory: bestWw.category,
+            roadName: br.roadName,
+            highwayClass: br.highwayClass,
+            lat: Number(br.midLat.toFixed(6)),
+            lon: Number(br.midLon.toFixed(6)),
+          });
+        }
+      }
+    }
+
+    // 2. Waterway Confluences (where two distinct waterways meet within 35 m)
+    const wwSample = waterways.slice(0, 180);
+    for (let i = 0; i < wwSample.length; i++) {
+      const a = wwSample[i];
+      if (a.vertices.length < 2) continue;
+      const aEnds = [a.vertices[0], a.vertices[a.vertices.length - 1]];
+
+      for (let j = i + 1; j < wwSample.length; j++) {
+        const b = wwSample[j];
+        if (b.vertices.length < 2) continue;
+        // Skip two segments that share the exact same real name unless they are different categories
+        if (
+          a.name === b.name &&
+          !a.name.includes('s/n') &&
+          a.category === b.category
+        ) {
+          continue;
+        }
+        if (haversineKm(a.midLat, a.midLon, b.midLat, b.midLon) > a.lengthKm + b.lengthKm + 0.4) {
+          continue;
+        }
+
+        let confluencePt: {lat: number; lon: number} | null = null;
+        for (const pt of aEnds) {
+          for (let k = 1; k < b.vertices.length; k++) {
+            const d = pointToSegmentKm(
+              pt.lat,
+              pt.lon,
+              b.vertices[k - 1].lat,
+              b.vertices[k - 1].lon,
+              b.vertices[k].lat,
+              b.vertices[k].lon
+            );
+            if (d <= 0.03) {
+              confluencePt = pt;
+              break;
+            }
+          }
+          if (confluencePt) break;
+        }
+
+        if (confluencePt) {
+          const dup = crossings.some(
+            (c) =>
+              haversineKm(c.lat, c.lon, confluencePt!.lat, confluencePt!.lon) <
+              0.14
+          );
+          if (!dup) {
+            const primary =
+              a.category === 'rio' || b.category === 'rio'
+                ? a.category === 'rio'
+                  ? a
+                  : b
+                : a;
+            crossings.push({
+              id: `seed-conf-${a.id}-${b.id}`,
+              kind: 'confluencia',
+              title: `Confluencia ${a.name} + ${b.name}`,
+              waterwayName: `${a.name} / ${b.name}`,
+              waterwayCategory: primary.category,
+              roadName: null,
+              highwayClass: null,
+              lat: Number(confluencePt.lat.toFixed(6)),
+              lon: Number(confluencePt.lon.toFixed(6)),
+            });
+          }
+        }
+      }
+      if (crossings.length >= 180) break;
+    }
+
+    const rios = waterways.filter((w) => w.category === 'rio').length;
+    const arroyos = waterways.filter((w) => w.category === 'arroyo').length;
+    const riachuelos = waterways.filter((w) => w.category === 'riachuelo').length;
+    const crucesViales = crossings.filter((c) => c.kind === 'puente-vial').length;
+    const confluencias = crossings.filter((c) => c.kind === 'confluencia').length;
+
+    const payload: WaterwaysPayload = {
+      source: 'OpenStreetMap (Overpass) · Red Hidrográfica y Semillas de Cruces',
+      bbox: [qWest, qSouth, qEast, qNorth],
+      counts: {
+        rios,
+        arroyos,
+        riachuelos,
+        crucesViales,
+        confluencias,
+        totalCauces: waterways.length,
+        totalSemillas: crossings.length,
+      },
+      waterways,
+      crossings,
+      cached: false,
+    };
+
+    if (waterwaysCache.size >= 60) {
+      const oldest = waterwaysCache.keys().next().value;
+      if (oldest) waterwaysCache.delete(oldest);
+    }
+    waterwaysCache.set(cacheKey, {fetchedAt: now, payload});
+    res.json(payload);
+  });
+
+  // --- DMH Paraguay Live Rainfall, Automatic Stations, Advisories & Hourly Impact Window ---
+  interface DmhEmaStation {
+    code: string;
+    name: string;
+    city: string;
+    department: string;
+    lat: number;
+    lon: number;
+    elevationM: number | null;
+    network: string;
+    txStatus: string;
+    isRecent: boolean;
+    observedLocal: string;
+    precipMm: number | null;
+    tempC: number | null;
+    humidityPct: number | null;
+    windMs: number | null;
+  }
+
+  interface DmhAccumRainStation {
+    stationId: number;
+    stationName: string;
+    dmhCode: string;
+    department: string;
+    network: string;
+    valueMm: number;
+    firstOccurrence: string;
+    lastOccurrence: string;
+    lastObserved: string;
+    txStatus: string;
+  }
+
+  interface DmhAdvisoryInfo {
+    active: boolean;
+    title: string;
+    detail: string;
+    sourceUrl: string;
+  }
+
+  interface DmhRainfallBundle {
+    fetchedAt: number;
+    updatedLocal: string;
+    emas: DmhEmaStation[];
+    accumStations: DmhAccumRainStation[];
+    advisory: DmhAdvisoryInfo;
+  }
+
+  let dmhRainfallBundleCache: DmhRainfallBundle | null = null;
+  let dmhRainfallInFlight: Promise<DmhRainfallBundle> | null = null;
+  const DMH_RAIN_TTL_MS = 10 * 60 * 1000;
+
+  const rainForecastCache = new Map<
+    string,
+    {
+      fetchedAt: number;
+      hourly: Array<{
+        timeIso: string;
+        precipMmH: number;
+        rainMmH: number;
+        probPct: number;
+      }>;
+    }
+  >();
+
+  async function fetchDmhRainfallBundle(): Promise<DmhRainfallBundle> {
+    const now = Date.now();
+    if (
+      dmhRainfallBundleCache &&
+      now - dmhRainfallBundleCache.fetchedAt < DMH_RAIN_TTL_MS
+    ) {
+      return dmhRainfallBundleCache;
+    }
+    if (dmhRainfallInFlight) {
+      return dmhRainfallInFlight;
+    }
+
+    dmhRainfallInFlight = (async () => {
+      const fetchWithTimeout = async (url: string, ms = 16000) => {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), ms);
+        try {
+          const resp = await fetch(url, {
+            signal: ctrl.signal,
+            headers: {
+              'User-Agent':
+                'Mozilla/5.0 (compatible; MonitorHidricoParaguay/1.0)',
+            },
+          });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status} (${url})`);
+          return await resp.text();
+        } finally {
+          clearTimeout(t);
+        }
+      };
+
+      const [emasRes, precipRes, avisosRes] = await Promise.allSettled([
+        fetchWithTimeout('https://www.meteorologia.gov.py/emas/data.json', 18000),
+        fetchWithTimeout(
+          'https://www.meteorologia.gov.py/precipitacion-automatica/data.php',
+          16000
+        ),
+        fetchWithTimeout('https://www.meteorologia.gov.py/avisos/', 16000),
+      ]);
+
+      let updatedLocal = '';
+      const emas: DmhEmaStation[] = [];
+      if (emasRes.status === 'fulfilled') {
+        try {
+          const json = JSON.parse(emasRes.value) as {
+            actualizado?: {utc?: string; local?: string};
+            estaciones?: Record<
+              string,
+              {
+                tiene_datos?: string;
+                metadatos?: {
+                  codigo?: string;
+                  nombre?: string;
+                  ciudad?: string;
+                  departamento?: string;
+                  latitud?: number;
+                  longitud?: number;
+                  altura?: number;
+                  red?: string;
+                  estado_transmision?: {estado?: string | null};
+                };
+                ultima_observacion?: {
+                  fecha?: {utc?: string; local?: string};
+                  temperatura_aire?: {valor?: number | null};
+                  humedad_relativa?: {valor?: number | null};
+                  precipitacion?: {valor?: number | null};
+                  velocidad_viento?: {valor?: number | null};
+                };
+              }
+            >;
+          };
+          updatedLocal = json.actualizado?.local ?? '';
+          const refMs = json.actualizado?.utc
+            ? Date.parse(json.actualizado.utc)
+            : Date.now();
+
+          for (const st of Object.values(json.estaciones ?? {})) {
+            const meta = st.metadatos;
+            if (
+              !meta ||
+              typeof meta.latitud !== 'number' ||
+              typeof meta.longitud !== 'number'
+            ) {
+              continue;
+            }
+            const obs = st.ultima_observacion;
+            const obsMs = obs?.fecha?.utc ? Date.parse(obs.fecha.utc) : 0;
+            const ageHours = obsMs > 0 ? (refMs - obsMs) / 3600000 : 999;
+            const txState =
+              meta.estado_transmision?.estado ??
+              (ageHours <= 6 ? 'actualizado' : 'sin transmisión reciente');
+
+            emas.push({
+              code: String(meta.codigo ?? ''),
+              name: String(meta.nombre ?? 'Estación DMH'),
+              city: String(meta.ciudad ?? ''),
+              department: String(meta.departamento ?? ''),
+              lat: meta.latitud,
+              lon: meta.longitud,
+              elevationM:
+                typeof meta.altura === 'number' ? meta.altura : null,
+              network: String(meta.red ?? 'DMH'),
+              txStatus: txState,
+              isRecent: st.tiene_datos === 'si' && ageHours <= 24,
+              observedLocal: String(obs?.fecha?.local ?? ''),
+              precipMm:
+                typeof obs?.precipitacion?.valor === 'number'
+                  ? obs.precipitacion.valor
+                  : null,
+              tempC:
+                typeof obs?.temperatura_aire?.valor === 'number'
+                  ? obs.temperatura_aire.valor
+                  : null,
+              humidityPct:
+                typeof obs?.humedad_relativa?.valor === 'number'
+                  ? obs.humedad_relativa.valor
+                  : null,
+              windMs:
+                typeof obs?.velocidad_viento?.valor === 'number'
+                  ? obs.velocidad_viento.valor
+                  : null,
+            });
+          }
+        } catch {
+          // Ignore parse error if upstream changed
+        }
+      }
+
+      const accumStations: DmhAccumRainStation[] = [];
+      if (precipRes.status === 'fulfilled') {
+        try {
+          const json = JSON.parse(precipRes.value) as {
+            data?: Array<{
+              station_id?: number;
+              station_name?: string;
+              dmh_code?: string;
+              department_name?: string;
+              network?: string;
+              value?: number;
+              first_occurrence?: string;
+              last_occurrence?: string;
+              last_observed?: string;
+              tx_status?: string;
+            }>;
+          };
+          for (const row of json.data ?? []) {
+            if (!row.station_name) continue;
+            accumStations.push({
+              stationId: Number(row.station_id ?? 0),
+              stationName: row.station_name,
+              dmhCode: String(row.dmh_code ?? ''),
+              department: String(row.department_name ?? ''),
+              network: String(row.network ?? 'DMH'),
+              valueMm: Number(row.value ?? 0),
+              firstOccurrence: String(row.first_occurrence ?? ''),
+              lastOccurrence: String(row.last_occurrence ?? ''),
+              lastObserved: String(row.last_observed ?? ''),
+              txStatus: String(row.tx_status ?? ''),
+            });
+          }
+        } catch {
+          // Ignore parse error
+        }
+      }
+
+      let advisory: DmhAdvisoryInfo = {
+        active: false,
+        title: 'Aviso Meteorológico DMH',
+        detail: 'No hay aviso meteorológico vigente.',
+        sourceUrl: 'https://www.meteorologia.gov.py/avisos/',
+      };
+      if (avisosRes.status === 'fulfilled') {
+        const body = avisosRes.value.split('<body')[1] ?? avisosRes.value;
+        const clean = body
+          .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+          .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+          .replace(/<[^>]+>/g, '\n')
+          .replace(/-->/g, '\n')
+          .replace(/\n\s*\n+/g, '\n');
+        const marker = 'Detalle de Aviso Meteorologico';
+        const idx = clean.indexOf(marker);
+        if (idx !== -1) {
+          const snippet = clean
+            .slice(idx + marker.length, idx + marker.length + 750)
+            .split('InicioAviso')[0]
+            .split('Centro Meteorológico')[0]
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (snippet) {
+            const noAlert = /no hay aviso meteorol[oó]gico vigente/i.test(snippet);
+            advisory = {
+              active: !noAlert,
+              title: noAlert
+                ? 'Sin aviso meteorológico especial vigente'
+                : 'Aviso Meteorológico Oficial DMH Vigente',
+              detail: snippet,
+              sourceUrl: 'https://www.meteorologia.gov.py/avisos/',
+            };
+          }
+        }
+      }
+
+      if (emas.length === 0 && accumStations.length === 0) {
+        throw new Error('No se pudieron obtener datos meteorológicos de la DMH');
+      }
+
+      const bundle: DmhRainfallBundle = {
+        fetchedAt: Date.now(),
+        updatedLocal,
+        emas,
+        accumStations,
+        advisory,
+      };
+      dmhRainfallBundleCache = bundle;
+      return bundle;
+    })();
+
+    try {
+      return await dmhRainfallInFlight;
+    } finally {
+      dmhRainfallInFlight = null;
+    }
+  }
+
+  async function fetchHourlyRainForecast(lat: number, lon: number) {
+    const key = `${lat.toFixed(2)},${lon.toFixed(2)}`;
+    const now = Date.now();
+    const hit = rainForecastCache.get(key);
+    if (hit && now - hit.fetchedAt < GLOFAS_CACHE_TTL_MS) {
+      return hit.hourly;
+    }
+
+    const url = new URL('https://api.open-meteo.com/v1/forecast');
+    url.searchParams.set('latitude', lat.toFixed(4));
+    url.searchParams.set('longitude', lon.toFixed(4));
+    url.searchParams.set(
+      'hourly',
+      'precipitation,precipitation_probability,rain'
+    );
+    url.searchParams.set('forecast_days', '3');
+    url.searchParams.set('timezone', 'America/Asuncion');
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);
+    try {
+      const resp = await fetch(url.toString(), {
+        signal: ctrl.signal,
+        headers: {'User-Agent': 'GEO-Lab-Paraguay-Monitor/1.0'},
+      });
+      if (!resp.ok) return [];
+      const json = (await resp.json()) as {
+        hourly?: {
+          time?: string[];
+          precipitation?: Array<number | null>;
+          rain?: Array<number | null>;
+          precipitation_probability?: Array<number | null>;
+        };
+      };
+      const times = json.hourly?.time ?? [];
+      const precips = json.hourly?.precipitation ?? [];
+      const rains = json.hourly?.rain ?? [];
+      const probs = json.hourly?.precipitation_probability ?? [];
+
+      const hourly = times.map((t, idx) => ({
+        timeIso: t,
+        precipMmH: Number((precips[idx] ?? 0).toFixed(2)),
+        rainMmH: Number((rains[idx] ?? precips[idx] ?? 0).toFixed(2)),
+        probPct: Math.round(probs[idx] ?? 0),
+      }));
+
+      rainForecastCache.set(key, {fetchedAt: now, hourly});
+      return hourly;
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  app.get('/api/hydrology/dmh-rainfall', async (req, res) => {
+    const latRaw = Number(req.query.lat);
+    const lonRaw = Number(req.query.lon);
+    const deptRaw =
+      typeof req.query.department === 'string' ? req.query.department : '';
+
+    if (
+      !Number.isFinite(latRaw) ||
+      !Number.isFinite(lonRaw) ||
+      latRaw < -28.5 ||
+      latRaw > -18.5 ||
+      lonRaw < -63.5 ||
+      lonRaw > -53.5
+    ) {
+      res.status(400).json({error: 'Coordenadas fuera de Paraguay'});
+      return;
+    }
+
+    try {
+      const [bundle, hourlyAll] = await Promise.all([
+        fetchDmhRainfallBundle(),
+        fetchHourlyRainForecast(latRaw, lonRaw),
+      ]);
+
+      const normDept = normalizeText(deptRaw);
+      const deptMatchAliases =
+        normDept === 'capital' || normDept === 'asuncion'
+          ? ['capital', 'asuncion', 'central']
+          : [normDept];
+
+      const nearestEmas = bundle.emas
+        .map((st) => {
+          const distKm = haversineKm(latRaw, lonRaw, st.lat, st.lon);
+          const sameDepartment = deptMatchAliases.some((a) =>
+            normalizeText(st.department).includes(a)
+          );
+          return {
+            ...st,
+            distanceKm: Number(distKm.toFixed(1)),
+            sameDepartment,
+          };
+        })
+        .sort((a, b) => {
+          if (a.isRecent !== b.isRecent) return a.isRecent ? -1 : 1;
+          return a.distanceKm - b.distanceKm;
+        })
+        .slice(0, 6);
+
+      const deptAccumStations = bundle.accumStations.filter((st) =>
+        deptMatchAliases.some((a) => normalizeText(st.department).includes(a))
+      );
+      const activeAccumStations = bundle.accumStations
+        .slice()
+        .sort((a, b) => b.valueMm - a.valueMm);
+
+      // Compute current hour in America/Asuncion (UTC-3)
+      const nowAsuncionMs = Date.now() - 3 * 3600 * 1000;
+      const nowAsuncionHourIso = new Date(nowAsuncionMs)
+        .toISOString()
+        .slice(0, 13);
+      let startIdx = hourlyAll.findIndex(
+        (h) => h.timeIso.slice(0, 13) >= nowAsuncionHourIso
+      );
+      if (startIdx < 0) startIdx = 0;
+
+      const upcoming48h = hourlyAll.slice(startIdx, startIdx + 48).map((h, i) => ({
+        ...h,
+        hoursFromNow: i,
+      }));
+      const upcoming72h = hourlyAll.slice(startIdx, startIdx + 72).map((h, i) => ({
+        ...h,
+        hoursFromNow: i,
+      }));
+
+      const deptLiveRainMaxMm = deptAccumStations.reduce(
+        (max, s) => Math.max(max, s.valueMm),
+        0
+      );
+      const nearestEmaRainMm = nearestEmas[0]?.precipMm ?? 0;
+      const currentForecastRate = upcoming72h[0]?.precipMmH ?? 0;
+
+      const isRainingNow =
+        currentForecastRate >= 0.2 ||
+        nearestEmaRainMm >= 0.2 ||
+        deptLiveRainMaxMm >= 0.5;
+
+      const firstRainPt = upcoming72h.find(
+        (h) => h.precipMmH >= 0.3 || (h.probPct >= 55 && h.precipMmH >= 0.1)
+      );
+      const hoursUntilRainStart = isRainingNow
+        ? 0
+        : firstRainPt
+          ? firstRainPt.hoursFromNow
+          : null;
+
+      let peakPt = upcoming72h[0] ?? null;
+      for (const pt of upcoming72h) {
+        if (!peakPt || pt.precipMmH > peakPt.precipMmH) {
+          peakPt = pt;
+        }
+      }
+
+      const accum24hMm = Number(
+        upcoming72h
+          .slice(0, 24)
+          .reduce((acc, h) => acc + h.precipMmH, 0)
+          .toFixed(1)
+      );
+      const accum48hMm = Number(
+        upcoming48h.reduce((acc, h) => acc + h.precipMmH, 0).toFixed(1)
+      );
+      const accum72hMm = Number(
+        upcoming72h.reduce((acc, h) => acc + h.precipMmH, 0).toFixed(1)
+      );
+      const maxProb48h = upcoming48h.reduce(
+        (max, h) => Math.max(max, h.probPct),
+        0
+      );
+
+      res.json({
+        source: 'DMH / DINAC Paraguay (EMAs + Precipitación Automática + Avisos) & Pronóstico Horario',
+        sourceUrl: 'https://www.meteorologia.gov.py/emas/',
+        updatedLocal: bundle.updatedLocal,
+        fetchedAt: new Date(bundle.fetchedAt).toISOString(),
+        advisory: bundle.advisory,
+        nearestEmas,
+        deptAccumStations,
+        nationalAccumStations: activeAccumStations.slice(0, 12),
+        rainSummary: {
+          isRainingNow,
+          deptLiveRainMaxMm: Number(deptLiveRainMaxMm.toFixed(1)),
+          nearestEmaRainMm: Number(nearestEmaRainMm.toFixed(1)),
+          hoursUntilRainStart,
+          nextRainWindowIso: firstRainPt?.timeIso ?? null,
+          hoursUntilPeak: peakPt ? peakPt.hoursFromNow : null,
+          peakHourIso: peakPt?.timeIso ?? null,
+          peakRateMmH: peakPt?.precipMmH ?? 0,
+          accum24hMm,
+          accum48hMm,
+          accum72hMm,
+          maxProb48h,
+        },
+        hourlyForecast: upcoming48h,
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Error al consultar lluvias y EMAs de DMH Paraguay';
+      res.status(502).json({error: message});
+    }
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: {middlewareMode: true},
@@ -898,6 +2377,25 @@ async function startServer() {
 
   app.listen(port, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${port}`);
+    // Pre-warm DMH and INE Censo 2022 catalogs in background
+    void fetchDmhStations().catch((err) => {
+      console.warn(
+        'Pre-warm DMH skipped:',
+        err instanceof Error ? err.message : err
+      );
+    });
+    void fetchDmhRainfallBundle().catch((err) => {
+      console.warn(
+        'Pre-warm DMH rainfall skipped:',
+        err instanceof Error ? err.message : err
+      );
+    });
+    void loadIneDistrictCatalog().catch((err) => {
+      console.warn(
+        'Pre-warm INE skipped:',
+        err instanceof Error ? err.message : err
+      );
+    });
   });
 }
 

@@ -5,7 +5,7 @@ import booleanPointInPolygon from '@turf/boolean-point-in-polygon';
 import bbox from '@turf/bbox';
 import distance from '@turf/distance';
 import type {Feature, MultiPolygon, Polygon} from 'geojson';
-import {Layers, LocateFixed, Upload, X} from 'lucide-react';
+import {Droplets, Layers, LocateFixed, Upload, X} from 'lucide-react';
 import {
   ASUNCION_LANDMARKS,
   AsuncionLandmark,
@@ -33,8 +33,20 @@ import {
   sampleCachedTerrariumElevation,
   sampleRealTerrariumElevation,
 } from '../utils/terrariumElevation';
-import {parseOpenBuildingsFile} from '../utils/openBuildingsParser';
+import {
+  parseOpenBuildingsFile,
+  parseShapefileBuildings,
+} from '../utils/openBuildingsParser';
 import type {LiveHydroSummary} from './HydrologyLivePanel';
+import {
+  computeCombinedDemographicExposure,
+  type IneDistrictCensusStats,
+} from '../utils/ineCensusClient';
+import {
+  SentinelWaterOverlayLayer,
+  type S2WaterScenesResponse,
+  type SatelliteWaterViewMode,
+} from '../utils/sentinelWaterLayer';
 
 export interface LiveMapSummary {
   activePointLabel: string;
@@ -48,9 +60,14 @@ export interface LiveMapSummary {
   activeZoneLabel: string;
   inDistrict: boolean;
   buildingsTotalCount: number;
+  buildingsTotalUnits: number;
   buildingsAtRiskCount: number;
   buildingsAtRiskUnits: number;
   estimatedPopAtRiskTotal: number;
+  estimatedPopCoveredTotal: number;
+  calibratedPopFactor: number;
+  dwellingStockCoveragePct: number | null;
+  pctDistrictPopAtRisk: number | null;
   buildingsSourceLabel: string;
 }
 
@@ -66,6 +83,7 @@ interface AsuncionTopoCanvasProps {
   showContours: boolean;
   showHousingPolygons: boolean;
   liveHydro?: LiveHydroSummary;
+  ineStats?: IneDistrictCensusStats | null;
   onLiveMapSummaryChange?: (summary: LiveMapSummary) => void;
   isVisible?: boolean;
 }
@@ -320,6 +338,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
   showContours,
   showHousingPolygons,
   liveHydro,
+  ineStats,
   onLiveMapSummaryChange,
   isVisible = true,
 }) => {
@@ -328,6 +347,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
   const leafletMapRef = useRef<L.Map | null>(null);
   const basemapLayerRef = useRef<L.TileLayer | null>(null);
   const terrariumLayerRef = useRef<TerrariumOverlayLayer | null>(null);
+  const sentinelWaterLayerRef = useRef<SentinelWaterOverlayLayer | null>(null);
   const vectorGroupRef = useRef<L.LayerGroup | null>(null);
   const buildingsGroupRef = useRef<L.LayerGroup | null>(null);
   const buildingsRendererRef = useRef<L.Canvas | null>(null);
@@ -343,6 +363,11 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
     showHousingPolygons
   );
   const [highlightSafeZones, setHighlightSafeZones] = useState<boolean>(true);
+  const [showSatelliteWater, setShowSatelliteWater] = useState<boolean>(true);
+  const [satWaterMode, setSatWaterMode] =
+    useState<SatelliteWaterViewMode>('both');
+  const [s2Scenes, setS2Scenes] = useState<S2WaterScenesResponse | null>(null);
+  const [s2ScenesLoading, setS2ScenesLoading] = useState<boolean>(false);
   const [selectedPoint, setSelectedPoint] = useState<InspectedPoint>({
     lat: district.lat,
     lon: district.lon,
@@ -373,6 +398,9 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
     RealBuildingFootprint[]
   >([]);
   const [importedFileLabel, setImportedFileLabel] = useState<string | null>(
+    null
+  );
+  const [importProgressLabel, setImportProgressLabel] = useState<string | null>(
     null
   );
   const [importError, setImportError] = useState<string | null>(null);
@@ -450,6 +478,9 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
     buildingsMapRef.current.clear();
     queriedBuildingBoxesRef.current.clear();
     setRealBuildings([]);
+    setImportedBuildings([]);
+    setImportedFileLabel(null);
+    setImportError(null);
     setBuildingsStatus('idle');
   }, [district.id, district.lat, district.lon, district.name]);
 
@@ -526,6 +557,40 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
     mapCenterLon,
   ]);
 
+  const isPointInActiveAoi = useCallback(
+    (lat: number, lon: number): boolean => {
+      if (isGaul) {
+        const targetGeo =
+          radiusKm > 0.05 && bufferGeoFeature
+            ? bufferGeoFeature
+            : realDistrictFeature;
+        if (targetGeo) {
+          return booleanPointInPolygon([lon, lat], targetGeo);
+        }
+        if (radiusKm > 0.05) {
+          return (
+            isInsidePolygon(lat, lon, fallbackPolygon) ||
+            distanceToPolygonKm(lat, lon, fallbackPolygon) <= radiusKm
+          );
+        }
+        return isInsidePolygon(lat, lon, fallbackPolygon);
+      }
+      const dKm = distance([lon, lat], [centerLon, centerLat], {
+        units: 'kilometers',
+      });
+      return dKm <= Math.max(1, radiusKm);
+    },
+    [
+      isGaul,
+      radiusKm,
+      bufferGeoFeature,
+      realDistrictFeature,
+      fallbackPolygon,
+      centerLat,
+      centerLon,
+    ]
+  );
+
   // Preload zoom-12 Terrarium SRTM tiles for the district bounds so profile & instant reads use real DEM
   useEffect(() => {
     let alive = true;
@@ -576,6 +641,19 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
       () => setRealTerrariumTick((t) => t + 1)
     ).addTo(map);
 
+    const sentinelWaterLayer = new SentinelWaterOverlayLayer(
+      {
+        enabled: showSatelliteWater,
+        viewMode: satWaterMode,
+        novItems: s2Scenes?.novemberItems ?? [],
+        curItems: s2Scenes?.currentItems ?? [],
+      },
+      {
+        opacity: 0.88,
+        zIndex: 310,
+      }
+    ).addTo(map);
+
     const vectorGroup = L.layerGroup().addTo(map);
     const buildingsRenderer = L.canvas({padding: 0.35});
     const buildingsGroup = L.layerGroup().addTo(map);
@@ -585,6 +663,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
     leafletMapRef.current = map;
     basemapLayerRef.current = baseLayer;
     terrariumLayerRef.current = terrariumLayer;
+    sentinelWaterLayerRef.current = sentinelWaterLayer;
     vectorGroupRef.current = vectorGroup;
     buildingsRendererRef.current = buildingsRenderer;
     buildingsGroupRef.current = buildingsGroup;
@@ -602,6 +681,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
       leafletMapRef.current = null;
       basemapLayerRef.current = null;
       terrariumLayerRef.current = null;
+      sentinelWaterLayerRef.current = null;
       vectorGroupRef.current = null;
       buildingsRendererRef.current = null;
       buildingsGroupRef.current = null;
@@ -654,6 +734,43 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
     district.minElevM,
     district.maxElevM,
   ]);
+
+  // Fetch Copernicus Sentinel-2 L2A scenes (November normal vs latest/current) for active district
+  useEffect(() => {
+    if (!showSatelliteWater) return;
+    let active = true;
+    setS2ScenesLoading(true);
+    fetch(
+      `/api/geo/s2-scenes?lat=${mapCenterLat.toFixed(3)}&lon=${mapCenterLon.toFixed(3)}`
+    )
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP error'))))
+      .then((data: S2WaterScenesResponse) => {
+        if (!active) return;
+        setS2Scenes(data);
+      })
+      .catch(() => {
+        if (!active) return;
+        setS2Scenes(null);
+      })
+      .finally(() => {
+        if (active) setS2ScenesLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [showSatelliteWater, mapCenterLat, mapCenterLon]);
+
+  // Update Sentinel-2 water comparison layer
+  useEffect(() => {
+    const layer = sentinelWaterLayerRef.current;
+    if (!layer) return;
+    layer.updateConfig({
+      enabled: showSatelliteWater,
+      viewMode: satWaterMode,
+      novItems: s2Scenes?.novemberItems ?? [],
+      curItems: s2Scenes?.currentItems ?? [],
+    });
+  }, [showSatelliteWater, satWaterMode, s2Scenes]);
 
   // Update vector boundaries, buffer, transect line, and housing polygons
   useEffect(() => {
@@ -871,21 +988,84 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
   const handleOpenBuildingsUpload = async (
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
-    const file = e.target.files?.[0];
+    const fileList = e.target.files ? Array.from(e.target.files) : [];
     e.target.value = '';
-    if (!file) return;
+    if (fileList.length === 0) return;
+
     setImportError(null);
+    setImportProgressLabel(null);
+
     try {
-      const text = await file.text();
-      const parsed = parseOpenBuildingsFile(file.name, text, 25000);
-      if (parsed.length === 0) {
+      const shpFile = fileList.find((f) =>
+        f.name.toLowerCase().endsWith('.shp')
+      );
+      const prjFile = fileList.find((f) =>
+        f.name.toLowerCase().endsWith('.prj')
+      );
+      const textFile =
+        fileList.find((f) => {
+          const lower = f.name.toLowerCase();
+          return (
+            lower.endsWith('.geojson') ||
+            lower.endsWith('.json') ||
+            lower.endsWith('.csv')
+          );
+        }) ?? (!shpFile ? fileList[0] : undefined);
+
+      let parsed;
+      let labelName = '';
+      const strictBbox: [number, number, number, number] = [
+        activeBbox[0],
+        activeBbox[1],
+        activeBbox[2],
+        activeBbox[3],
+      ];
+
+      if (shpFile) {
+        labelName = shpFile.name;
+        setImportProgressLabel(`Filtrando ${district.name} (0%)...`);
+        const prjText = prjFile ? await prjFile.text() : undefined;
+        parsed = await parseShapefileBuildings(shpFile, {
+          bboxFilter: strictBbox,
+          polygonContains: isPointInActiveAoi,
+          prjText,
+          maxCount: 40000,
+          onProgress: (pct) => {
+            setImportProgressLabel(`Filtrando ${district.name} (${pct}%)...`);
+          },
+        });
+      } else if (textFile) {
+        labelName = textFile.name;
+        if (textFile.size > 120 * 1024 * 1024) {
+          setImportError(
+            'El archivo supera 120 MB en texto. Selecciona el .shp directamente (sin .dbf) o recórtalo al distrito en QGIS/GEE.'
+          );
+          return;
+        }
+        const text = await textFile.text();
+        parsed = parseOpenBuildingsFile(
+          textFile.name,
+          text,
+          40000,
+          strictBbox,
+          isPointInActiveAoi
+        );
+      } else {
         setImportError(
-          'No se detectaron polígonos válidos en el archivo (.geojson o .csv Open Buildings).'
+          'Selecciona el archivo .shp (opcionalmente junto con .prj), o un recorte .geojson / .csv.'
         );
         return;
       }
+
+      if (!parsed || parsed.length === 0) {
+        setImportError(
+          `No se encontraron polígonos dentro de ${district.name} en el archivo seleccionado.`
+        );
+        return;
+      }
+
       setImportedBuildings(parsed);
-      setImportedFileLabel(file.name);
+      setImportedFileLabel(labelName);
       setShowPolysOverlay(true);
 
       // Prefetch Terrarium DEM across imported footprints
@@ -914,14 +1094,20 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
           setRealTerrariumTick((t) => t + 1)
         );
       }
-    } catch {
-      setImportError('No se pudo leer el archivo. Verifica que sea GeoJSON o CSV válido.');
+    } catch (err) {
+      setImportError(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo leer el archivo. Formatos compatibles: .shp, .geojson o .csv.'
+      );
+    } finally {
+      setImportProgressLabel(null);
     }
   };
 
   // Evaluate each real building against real Terrarium SRTM elevation & current riverBaselineM
   const evaluatedBuildings = useMemo(() => {
-    const sourceList =
+    const rawList =
       importedBuildings.length > 0
         ? importedBuildings
         : realBuildings.length > 0
@@ -930,9 +1116,15 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
             ? housingPolys2026
             : [];
 
+    const sourceList = rawList.filter((b) =>
+      isPointInActiveAoi(b.centerLat, b.centerLon)
+    );
+
+    let totalUnits = 0;
     let atRiskCount = 0;
     let atRiskUnits = 0;
     const items = sourceList.map((b) => {
+      totalUnits += b.unitsEstimated;
       const real = sampleCachedTerrariumElevation(b.centerLat, b.centerLon, 12);
       const elev = real
         ? real.elevM
@@ -954,6 +1146,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
     return {
       items,
       totalCount: items.length,
+      totalUnits,
       atRiskCount,
       atRiskUnits,
       isRealFootprints: importedBuildings.length > 0 || realBuildings.length > 0,
@@ -968,7 +1161,24 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
     district,
     riverBaselineM,
     realTerrariumTick,
+    isPointInActiveAoi,
   ]);
+
+  const combinedExposure = useMemo(
+    () =>
+      computeCombinedDemographicExposure(
+        ineStats,
+        evaluatedBuildings.totalCount,
+        evaluatedBuildings.totalUnits,
+        evaluatedBuildings.atRiskUnits
+      ),
+    [
+      ineStats,
+      evaluatedBuildings.totalCount,
+      evaluatedBuildings.totalUnits,
+      evaluatedBuildings.atRiskUnits,
+    ]
+  );
 
   // Render thousands of exact house polygons fast via Leaflet Canvas renderer
   useEffect(() => {
@@ -1252,7 +1462,9 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
         }
       }
 
-      const estimatedPopAtRisk = Math.round(nearbyAtRiskUnits * 3.8);
+      const estimatedPopAtRisk = Math.round(
+        nearbyAtRiskUnits * combinedExposure.calibratedFactor
+      );
 
       return {
         elev,
@@ -1275,6 +1487,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
       fallbackPolygon,
       realDistrictFeature,
       evaluatedBuildings,
+      combinedExposure.calibratedFactor,
       realTerrariumTick,
     ]
   );
@@ -1311,9 +1524,14 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
       activeZoneLabel: clickedInspection.zone.label,
       inDistrict: clickedInspection.inDistrict,
       buildingsTotalCount: evaluatedBuildings.totalCount,
+      buildingsTotalUnits: evaluatedBuildings.totalUnits,
       buildingsAtRiskCount: evaluatedBuildings.atRiskCount,
       buildingsAtRiskUnits: evaluatedBuildings.atRiskUnits,
-      estimatedPopAtRiskTotal: Math.round(evaluatedBuildings.atRiskUnits * 3.8),
+      estimatedPopAtRiskTotal: combinedExposure.estimatedPopAtRisk,
+      estimatedPopCoveredTotal: combinedExposure.estimatedPopCovered,
+      calibratedPopFactor: combinedExposure.calibratedFactor,
+      dwellingStockCoveragePct: combinedExposure.dwellingStockCoveragePct,
+      pctDistrictPopAtRisk: combinedExposure.pctDistrictPopAtRisk,
       buildingsSourceLabel,
     });
   }, [
@@ -1321,6 +1539,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
     selectedPoint,
     clickedInspection,
     evaluatedBuildings,
+    combinedExposure,
     importedFileLabel,
   ]);
 
@@ -1553,6 +1772,20 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
 
           <button
             type="button"
+            onClick={() => setShowSatelliteWater((v) => !v)}
+            className={`px-2.5 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5 ${
+              showSatelliteWater
+                ? 'bg-sky-700 text-white border-sky-700'
+                : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+            }`}
+            title="Capa satelital Sentinel-2 L2A: flujo normal de noviembre (azul) vs agua actual (celeste claro)"
+          >
+            <Droplets className="w-3 h-3" aria-hidden="true" />
+            Agua Satelital
+          </button>
+
+          <button
+            type="button"
             onClick={fitMapToAoi}
             className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 rounded border border-slate-200 cursor-pointer whitespace-nowrap"
           >
@@ -1563,20 +1796,24 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
           <input
             ref={fileInputRef}
             type="file"
-            accept=".geojson,.json,.csv"
+            accept=".shp,.prj,.geojson,.json,.csv"
+            multiple
             onChange={handleOpenBuildingsUpload}
             className="hidden"
           />
           <button
             type="button"
+            disabled={Boolean(importProgressLabel)}
             onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-emerald-50 hover:bg-emerald-100 text-emerald-900 rounded border border-emerald-300 cursor-pointer whitespace-nowrap"
-            title="Cargar recorte .geojson o .csv exportado desde Google Open Buildings v3"
+            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-emerald-50 hover:bg-emerald-100 text-emerald-900 rounded border border-emerald-300 cursor-pointer whitespace-nowrap disabled:opacity-60"
+            title="Cargar buildings_polygons.shp (sin .dbf) o recorte .geojson / .csv de Google Open Buildings v3"
           >
             <Upload className="w-3 h-3" aria-hidden="true" />
-            {importedFileLabel
-              ? `Open Buildings (${importedBuildings.length.toLocaleString('es-PY')})`
-              : 'Importar Open Buildings'}
+            {importProgressLabel
+              ? importProgressLabel
+              : importedFileLabel
+                ? `Open Buildings (${importedBuildings.length.toLocaleString('es-PY')})`
+                : 'Importar Open Buildings'}
           </button>
           {importedFileLabel && (
             <button
@@ -1593,6 +1830,67 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
           )}
         </div>
       </div>
+
+      {showSatelliteWater && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 border-b border-sky-200 bg-sky-50/70 text-[11px]">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-700">
+            <span className="font-semibold text-sky-950">
+              Copernicus Sentinel-2 L2A (Máscara hídrica SCL):
+            </span>
+            {s2ScenesLoading ? (
+              <span className="font-mono text-slate-500">
+                Buscando escenas limpias de noviembre y actuales...
+              </span>
+            ) : s2Scenes ? (
+              <span className="font-mono tabular-nums flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 inline-block rounded-xs bg-[#1d4ed8] border border-blue-950" />
+                  Flujo normal (Nov):{' '}
+                  {s2Scenes.novemberDate ?? 'Sin escena'}
+                  {s2Scenes.novemberCloudPct !== null
+                    ? ` (${s2Scenes.novemberCloudPct}% nubes)`
+                    : ''}
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 inline-block rounded-xs bg-[#67e8f9] border border-cyan-700" />
+                  Agua actual:{' '}
+                  {s2Scenes.currentDate ?? 'Sin escena'}
+                  {s2Scenes.currentCloudPct !== null
+                    ? ` (${s2Scenes.currentCloudPct}% nubes)`
+                    : ''}
+                </span>
+              </span>
+            ) : (
+              <span className="font-mono text-slate-500">
+                Escenas Sentinel-2 no disponibles temporalmente para este sector
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1 p-0.5 bg-white rounded border border-sky-200 shrink-0">
+            {(
+              [
+                {id: 'both', label: 'Nov + Actual'},
+                {id: 'november', label: 'Solo Nov (Azul)'},
+                {id: 'current', label: 'Solo Actual (Celeste)'},
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setSatWaterMode(opt.id)}
+                className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  satWaterMode === opt.id
+                    ? 'bg-sky-700 text-white'
+                    : 'text-slate-700 hover:bg-sky-50'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {importError && (
         <div className="px-4 py-1.5 bg-red-50 border-b border-red-200 text-xs text-red-700">
@@ -1769,7 +2067,12 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
                           </span>
                         </div>
                         <div className="text-[10px] text-slate-500 mt-0.5">
-                          Radio local 350 m · est. 3.8 hab./vivienda
+                          Radio local 450 m · Factor INE{' '}
+                          {combinedExposure.calibratedFactor.toFixed(2)}{' '}
+                          hab./estructura
+                          {ineStats
+                            ? ` (Censo 2022: ${ineStats.occupancyRatePct}% ocupación)`
+                            : ''}
                         </div>
                       </div>
                     </div>
@@ -1841,6 +2144,22 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
                   Zona Segura (Riesgo Bajo)
                 </span>
               )}
+              {showSatelliteWater && (
+                <>
+                  {(satWaterMode === 'both' || satWaterMode === 'november') && (
+                    <span className="inline-flex items-center gap-1.5 font-medium text-blue-800">
+                      <span className="w-2.5 h-2.5 inline-block bg-[#1d4ed8] border border-blue-950" />
+                      Flujo normal (Nov)
+                    </span>
+                  )}
+                  {(satWaterMode === 'both' || satWaterMode === 'current') && (
+                    <span className="inline-flex items-center gap-1.5 font-medium text-cyan-800">
+                      <span className="w-2.5 h-2.5 inline-block bg-[#67e8f9] border border-cyan-700" />
+                      Agua actual (Celeste claro)
+                    </span>
+                  )}
+                </>
+              )}
               {showPolysOverlay && (
                 <>
                   <span className="inline-flex items-center gap-1.5">
@@ -1853,11 +2172,15 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
                   </span>
                   <span className="font-mono text-slate-700">
                     {evaluatedBuildings.isImportedOpenBuildings
-                      ? `· ${evaluatedBuildings.totalCount.toLocaleString('es-PY')} edificios Open Buildings (${evaluatedBuildings.atRiskCount.toLocaleString('es-PY')} en riesgo Crítico/Alto)`
+                      ? `· ${evaluatedBuildings.totalCount.toLocaleString('es-PY')} Open Buildings (${evaluatedBuildings.atRiskCount.toLocaleString('es-PY')} Crítico/Alto · ~${combinedExposure.estimatedPopAtRisk.toLocaleString('es-PY')} hab. INE${
+                          combinedExposure.pctDistrictPopAtRisk !== null
+                            ? ` · ${combinedExposure.pctDistrictPopAtRisk}% del distrito`
+                            : ''
+                        })`
                       : buildingsStatus === 'loading'
                         ? 'Cargando huellas reales en los sectores ribereños...'
                         : evaluatedBuildings.isRealFootprints
-                          ? `· ${evaluatedBuildings.totalCount.toLocaleString('es-PY')} casas reales (${evaluatedBuildings.atRiskCount.toLocaleString('es-PY')} en riesgo Crítico/Alto · mueve el mapa para cargar otro sector)`
+                          ? `· ${evaluatedBuildings.totalCount.toLocaleString('es-PY')} casas reales (${evaluatedBuildings.atRiskCount.toLocaleString('es-PY')} en riesgo Crítico/Alto · ~${combinedExposure.estimatedPopAtRisk.toLocaleString('es-PY')} hab. INE)`
                           : '· Modo referencial'}
                   </span>
                 </>
@@ -1944,7 +2267,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
 
               <div className="bg-white border border-slate-200 rounded px-2.5 py-2">
                 <div className="text-[11px] text-slate-500">
-                  Población en riesgo
+                  Población en riesgo (INE {ineStats ? `×${combinedExposure.calibratedFactor.toFixed(2)}` : 'est.'})
                 </div>
                 <div className="font-mono font-semibold text-slate-900 mt-0.5">
                   {activeInspection.nearbyAtRiskUnits > 0

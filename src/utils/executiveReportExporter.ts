@@ -7,6 +7,7 @@ import type {ParaguayDistrict} from '../data/paraguayDistricts';
 import type {LiveHydroSummary} from '../components/HydrologyLivePanel';
 import type {LiveMapSummary} from '../components/AsuncionTopoCanvas';
 import type {GeeScriptConfig} from './geeScriptGenerator';
+import type {IneDistrictCensusStats} from './ineCensusClient';
 
 export interface ExecutiveReportInput {
   config: GeeScriptConfig;
@@ -16,6 +17,7 @@ export interface ExecutiveReportInput {
   totalExposedHouses2026: number;
   liveHydro: LiveHydroSummary;
   liveMap?: LiveMapSummary;
+  ineStats?: IneDistrictCensusStats | null;
 }
 
 function slugifyFilename(name: string): string {
@@ -97,6 +99,7 @@ export function buildExecutiveReportText(input: ExecutiveReportInput): string {
     totalExposedHouses2026,
     liveHydro,
     liveMap,
+    ineStats,
   } = input;
 
   const isGaul = config.aoiMode === 'fao-gaul-buffer';
@@ -188,29 +191,64 @@ export function buildExecutiveReportText(input: ExecutiveReportInput): string {
   }
   lines.push('');
 
-  lines.push('3. INSPECCIÓN LOCAL Y EXPOSICIÓN HABITACIONAL (MAPA ACTIVO)');
+  lines.push('3. DEMOGRAFÍA OFICIAL INE (CENSO 2022) Y CRUCE CON OPEN BUILDINGS');
   lines.push('--------------------------------------------------------------------------------');
-  if (liveMap) {
-    lines.push(`- Punto inspeccionado     : ${liveMap.activePointLabel} (${liveMap.activeLat.toFixed(5)}, ${liveMap.activeLon.toFixed(5)})`);
+  if (ineStats) {
     lines.push(
-      `- Altitud y pendiente     : ${liveMap.activeElevM.toFixed(1)} m s.n.m. · ${liveMap.activeSlopeDeg.toFixed(1)}°`
+      `- Población total (Censo 2022) : ${ineStats.populationTotal.toLocaleString('es-PY')} habitantes (Código INE ${ineStats.districtCode})`
     );
     lines.push(
-      `- Altura sobre cota río   : ${liveMap.activeHeightAboveRiverM >= 0 ? '+' : ''}${liveMap.activeHeightAboveRiverM.toFixed(1)} m`
+      `- Viviendas INE (Tot. / Ocup.) : ${ineStats.totalDwellings.toLocaleString('es-PY')} totales / ${ineStats.occupiedDwellings.toLocaleString('es-PY')} ocupadas (${ineStats.occupancyRatePct}% ocupación)`
     );
     lines.push(
-      `- Índice IRI / Nivel      : ${liveMap.activeIriScore}/100 (Riesgo ${liveMap.activeRiskLevel})`
-    );
-    lines.push(`- Piso altitudinal        : ${liveMap.activeZoneLabel}`);
-    lines.push(
-      `- Edificios en vista      : ${liveMap.buildingsTotalCount.toLocaleString('es-PY')} huellas analizadas`
+      `- Hogares particulares INE     : ${ineStats.householdsTotal.toLocaleString('es-PY')} hogares`
     );
     lines.push(
-      `- En riesgo Crítico/Alto  : ${liveMap.buildingsAtRiskCount.toLocaleString('es-PY')} edificaciones (~${liveMap.estimatedPopAtRiskTotal.toLocaleString('es-PY')} hab. est.)`
+      `- Factor censal calibrado      : ${ineStats.personsPerTotalDwelling.toFixed(2)} hab./estructura (${ineStats.personsPerOccupiedDwelling.toFixed(2)} hab./viv. ocupada)`
     );
-    lines.push(`- Fuente de huellas       : ${liveMap.buildingsSourceLabel}`);
+    if (ineStats.densityKm2 !== null || ineStats.nbiPct !== null) {
+      lines.push(
+        `- Densidad y vulnerabilidad    : ${
+          ineStats.densityKm2 !== null
+            ? `${ineStats.densityKm2.toLocaleString('es-PY')} hab./km²`
+            : 's/d'
+        } · NBI: ${ineStats.nbiPct !== null ? `${ineStats.nbiPct}%` : 's/d'} · Hacinamiento: ${
+          ineStats.overcrowdingPct !== null ? `${ineStats.overcrowdingPct}%` : 's/d'
+        }`
+      );
+    }
   } else {
-    lines.push('- Inspección interactiva  : Sin lectura activa del visor');
+    lines.push('- Censo Nacional 2022 (INE)    : Datos censales pendientes de sincronización');
+  }
+  if (liveMap) {
+    lines.push(`- Punto inspeccionado          : ${liveMap.activePointLabel} (${liveMap.activeLat.toFixed(5)}, ${liveMap.activeLon.toFixed(5)})`);
+    lines.push(
+      `- Altitud y pendiente          : ${liveMap.activeElevM.toFixed(1)} m s.n.m. · ${liveMap.activeSlopeDeg.toFixed(1)}°`
+    );
+    lines.push(
+      `- Altura sobre cota río        : ${liveMap.activeHeightAboveRiverM >= 0 ? '+' : ''}${liveMap.activeHeightAboveRiverM.toFixed(1)} m`
+    );
+    lines.push(
+      `- Índice IRI / Nivel           : ${liveMap.activeIriScore}/100 (Riesgo ${liveMap.activeRiskLevel})`
+    );
+    lines.push(`- Piso altitudinal             : ${liveMap.activeZoneLabel}`);
+    lines.push(
+      `- Huellas cargadas (visor)     : ${liveMap.buildingsTotalCount.toLocaleString('es-PY')} huellas${
+        liveMap.dwellingStockCoveragePct !== null
+          ? ` (${liveMap.dwellingStockCoveragePct}% del stock censal INE)`
+          : ''
+      }`
+    );
+    lines.push(
+      `- En riesgo Crítico/Alto       : ${liveMap.buildingsAtRiskCount.toLocaleString('es-PY')} edificaciones · ~${liveMap.estimatedPopAtRiskTotal.toLocaleString('es-PY')} hab.${
+        liveMap.pctDistrictPopAtRisk !== null
+          ? ` (${liveMap.pctDistrictPopAtRisk}% de la población distrital)`
+          : ''
+      }`
+    );
+    lines.push(`- Fuente de huellas            : ${liveMap.buildingsSourceLabel}`);
+  } else {
+    lines.push('- Inspección interactiva       : Sin lectura activa del visor');
   }
   lines.push('');
 
@@ -246,9 +284,9 @@ export function buildExecutiveReportText(input: ExecutiveReportInput): string {
   lines.push('6. PARÁMETROS METODOLÓGICOS Y FUENTES OFICIALES');
   lines.push('--------------------------------------------------------------------------------');
   lines.push('- Índice IRI (0-100): 0,62·Cota + 0,23·Pendiente + 0,15·Crecida');
-  lines.push('- Factor demográfico: ~3,8 habitantes por vivienda expuesta');
+  lines.push('- Factor demográfico: Calibrado por distrito según Censo 2022 INE (Población / Viviendas totales)');
   lines.push(
-    '- Fuentes: NASA/USGS SRTM 30 m (SRTMGL1_003), AWS Terrarium, DMH/DINAC Paraguay, Copernicus GloFAS v4, Sentinel-1 SAR, Sentinel-2, JRC/GSW1_4, INE/DGEEC (geoBoundaries ADM2), FAO GAUL 2015, Google Open Buildings v3 y OpenStreetMap.'
+    '- Fuentes: NASA/USGS SRTM 30 m (SRTMGL1_003), AWS Terrarium, DMH/DINAC Paraguay, Copernicus GloFAS v4, Sentinel-1 SAR, Sentinel-2, JRC/GSW1_4, Portal Geoestadístico INE Paraguay (Censo 2022), INE/DGEEC (geoBoundaries ADM2), FAO GAUL 2015, Google Open Buildings v3 y OpenStreetMap.'
   );
   lines.push('================================================================================');
 
@@ -272,6 +310,7 @@ export function exportExecutiveReportPdf(input: ExecutiveReportInput): void {
     totalExposedHouses2026,
     liveHydro,
     liveMap,
+    ineStats,
   } = input;
 
   const doc = new jsPDF({
@@ -387,17 +426,24 @@ export function exportExecutiveReportPdf(input: ExecutiveReportInput): void {
       sub: `Ref. río: ${config.riverBaselineM.toFixed(1)} m`,
     },
     {
-      label: 'EXPOSICIÓN 2026',
-      value:
-        liveMap && liveMap.buildingsAtRiskCount > 0
+      label: 'POBLACIÓN (INE 2022)',
+      value: ineStats
+        ? `${ineStats.populationTotal.toLocaleString('es-PY')} hab.`
+        : liveMap && liveMap.buildingsAtRiskCount > 0
           ? `${liveMap.buildingsAtRiskCount.toLocaleString('es-PY')} edif.`
-          : district.id === 'asuncion'
-            ? `~${totalExposedHouses2026.toLocaleString('es-PY')} viv.`
-            : 'OBv3 + S2',
+          : 'OBv3 + INE',
       sub:
         liveMap && liveMap.estimatedPopAtRiskTotal > 0
-          ? `~${liveMap.estimatedPopAtRiskTotal.toLocaleString('es-PY')} hab. en vista`
-          : 'Riesgo Crítico/Alto',
+          ? `En riesgo: ~${liveMap.estimatedPopAtRiskTotal.toLocaleString('es-PY')} hab.${
+              liveMap.pctDistrictPopAtRisk !== null
+                ? ` (${liveMap.pctDistrictPopAtRisk}%)`
+                : ''
+            }`
+          : ineStats
+            ? `${ineStats.totalDwellings.toLocaleString('es-PY')} viv. · ${ineStats.personsPerTotalDwelling.toFixed(2)} h/v`
+            : district.id === 'asuncion'
+              ? `~${totalExposedHouses2026.toLocaleString('es-PY')} viv. ref.`
+              : 'Riesgo Crítico/Alto',
     },
   ];
 
@@ -493,8 +539,26 @@ export function exportExecutiveReportPdf(input: ExecutiveReportInput): void {
   );
   y += 2.5;
 
-  // Section 3: Local Map Snapshot
-  drawSectionHeading('3. LECTURA DEL VISOR TOPOGRÁFICO Y VIVIENDAS EN RIESGO');
+  // Section 3: INE Census 2022 + Local Map Snapshot
+  drawSectionHeading('3. CENSO INE 2022, VISOR TOPOGRÁFICO Y OPEN BUILDINGS');
+  if (ineStats) {
+    drawKeyValueRow(
+      'Censo INE 2022:',
+      `${ineStats.populationTotal.toLocaleString('es-PY')} hab.  |  ${ineStats.totalDwellings.toLocaleString('es-PY')} viviendas (${ineStats.occupiedDwellings.toLocaleString('es-PY')} ocupadas, ${ineStats.occupancyRatePct}%)  |  ${ineStats.householdsTotal.toLocaleString('es-PY')} hogares`
+    );
+    drawKeyValueRow(
+      'Densidad y social:',
+      `${
+        ineStats.densityKm2 !== null
+          ? `${ineStats.densityKm2.toLocaleString('es-PY')} hab./km²`
+          : 'N/D'
+      }  |  Factor: ${ineStats.personsPerTotalDwelling.toFixed(2)} hab./estructura (${ineStats.personsPerOccupiedDwelling.toFixed(2)} ocup.)  |  NBI: ${
+        ineStats.nbiPct !== null ? `${ineStats.nbiPct}%` : 'N/D'
+      }  |  Hacinamiento: ${
+        ineStats.overcrowdingPct !== null ? `${ineStats.overcrowdingPct}%` : 'N/D'
+      }`
+    );
+  }
   if (liveMap) {
     drawKeyValueRow(
       'Sitio seleccionado:',
@@ -506,8 +570,16 @@ export function exportExecutiveReportPdf(input: ExecutiveReportInput): void {
     );
     drawKeyValueRow('Piso altitudinal:', liveMap.activeZoneLabel);
     drawKeyValueRow(
-      'Parque edilicio:',
-      `${liveMap.buildingsTotalCount.toLocaleString('es-PY')} huellas evaluadas  |  ${liveMap.buildingsAtRiskCount.toLocaleString('es-PY')} en riesgo Crítico/Alto (~${liveMap.estimatedPopAtRiskTotal.toLocaleString('es-PY')} hab. est.)`
+      'Cruce edilicio:',
+      `${liveMap.buildingsTotalCount.toLocaleString('es-PY')} huellas${
+        liveMap.dwellingStockCoveragePct !== null
+          ? ` (${liveMap.dwellingStockCoveragePct}% stock INE)`
+          : ''
+      }  |  ${liveMap.buildingsAtRiskCount.toLocaleString('es-PY')} en riesgo Crítico/Alto (~${liveMap.estimatedPopAtRiskTotal.toLocaleString('es-PY')} hab.${
+        liveMap.pctDistrictPopAtRisk !== null
+          ? ` · ${liveMap.pctDistrictPopAtRisk}% del distrito`
+          : ''
+      })`
     );
     drawKeyValueRow('Capa edilicia activa:', liveMap.buildingsSourceLabel);
   } else {
@@ -640,7 +712,11 @@ export function exportExecutiveReportPdf(input: ExecutiveReportInput): void {
   // Section 6: Methodology & Official Sources
   drawSectionHeading('6. METODOLOGÍA Y FUENTES OFICIALES');
   const methText = sanitizePdfText(
-    'Índice IRI (0-100) = 0,62·Cota + 0,23·Pendiente + 0,15·Crecida | Factor poblacional: ~3,8 hab./vivienda | Fuentes: NASA/USGS SRTM 30 m (SRTMGL1_003), AWS Terrarium, DMH/DINAC Paraguay, Copernicus GloFAS v4, Sentinel-1 SAR, Sentinel-2, JRC/GSW1_4, INE/DGEEC (geoBoundaries ADM2), FAO GAUL 2015, Google Open Buildings v3 y OpenStreetMap.'
+    `Índice IRI (0-100) = 0,62·Cota + 0,23·Pendiente + 0,15·Crecida | Factor poblacional calibrado INE Censo 2022: ${
+      ineStats
+        ? `${ineStats.personsPerTotalDwelling.toFixed(2)} hab./estructura (${ineStats.personsPerOccupiedDwelling.toFixed(2)} hab./viv. ocupada)`
+        : '~3,8 hab./vivienda'
+    } | Fuentes: NASA/USGS SRTM 30 m (SRTMGL1_003), AWS Terrarium, DMH/DINAC Paraguay, Copernicus GloFAS v4, Sentinel-1 SAR, Sentinel-2, JRC/GSW1_4, Portal Geoestadístico INE Paraguay (Censo 2022), INE/DGEEC (geoBoundaries ADM2), FAO GAUL 2015, Google Open Buildings v3 y OpenStreetMap.`
   );
   const methLines = doc.splitTextToSize(methText, contentWidth - 2);
   ensureSpace(methLines.length * 4 + 4);

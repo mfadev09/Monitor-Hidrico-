@@ -381,8 +381,15 @@ export const HydrologyLivePanel: React.FC<HydrologyLivePanelProps> = ({
                 Consultando niveles oficiales en meteorologia.gov.py...
               </div>
             ) : dmhError && !dmhData ? (
-              <div className="p-4 border border-red-200 rounded-md bg-red-50 text-xs text-red-800">
-                No se pudo obtener la tabla DMH: {dmhError}
+              <div className="p-4 border border-red-200 rounded-md bg-red-50 text-xs text-red-800 flex flex-wrap items-center justify-between gap-2">
+                <span>No se pudo obtener la tabla DMH: {dmhError}</span>
+                <button
+                  type="button"
+                  onClick={() => void loadDmh()}
+                  className="px-2.5 py-1 text-[11px] font-semibold bg-white text-red-800 border border-red-300 rounded hover:bg-red-100 cursor-pointer"
+                >
+                  Reintentar
+                </button>
               </div>
             ) : activeStation ? (
               <div className="border border-slate-200 rounded-md bg-slate-50 p-3.5 space-y-3">

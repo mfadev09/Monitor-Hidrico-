@@ -1,12 +1,17 @@
-import {useMemo, useState} from 'react';
+import {useEffect, useMemo, useState} from 'react';
 import {ArrowUpRight, Check, Copy, FileDown, FileText, RotateCcw, SlidersHorizontal, Waves} from 'lucide-react';
 import {AsuncionTopoCanvas, LiveMapSummary} from './components/AsuncionTopoCanvas';
 import {GeeCodeViewer} from './components/GeeCodeViewer';
 import {HydrologyLivePanel, LiveHydroSummary} from './components/HydrologyLivePanel';
+import {RainfallCrossingsPanel} from './components/RainfallCrossingsPanel';
 import {
   exportExecutiveReportPdf,
   exportExecutiveReportTxt,
 } from './utils/executiveReportExporter';
+import {
+  fetchIneDistrictStats,
+  type IneDistrictCensusStats,
+} from './utils/ineCensusClient';
 import {
   ELEVATION_ZONES,
   EXPOSED_HOUSING_SECTORS_2026,
@@ -25,7 +30,7 @@ import {
   generateGeeScript,
 } from './utils/geeScriptGenerator';
 
-type WorkspaceTab = 'mapa' | 'hidrologia' | 'viviendas' | 'gee';
+type WorkspaceTab = 'mapa' | 'hidrologia' | 'lluvia-cauces' | 'viviendas' | 'gee';
 
 export default function App() {
   const [config, setConfig] = useState<GeeScriptConfig>(DEFAULT_GEE_CONFIG);
@@ -33,6 +38,8 @@ export default function App() {
   const [headerCopied, setHeaderCopied] = useState(false);
   const [liveHydroSummary, setLiveHydroSummary] = useState<LiveHydroSummary>({});
   const [liveMapSummary, setLiveMapSummary] = useState<LiveMapSummary | undefined>(undefined);
+  const [ineStats, setIneStats] = useState<IneDistrictCensusStats | null>(null);
+  const [ineLoading, setIneLoading] = useState<boolean>(false);
   const [exportFeedback, setExportFeedback] = useState<'pdf' | 'txt' | null>(null);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('mapa');
 
@@ -48,6 +55,26 @@ export default function App() {
     () => findDistrictById(config.districtId),
     [config.districtId]
   );
+
+  useEffect(() => {
+    let active = true;
+    setIneLoading(true);
+    fetchIneDistrictStats(selectedDistrict)
+      .then((data) => {
+        if (!active) return;
+        setIneStats(data);
+      })
+      .catch(() => {
+        if (!active) return;
+        setIneStats(null);
+      })
+      .finally(() => {
+        if (active) setIneLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedDistrict]);
 
   const filteredDistricts = useMemo(() => {
     if (deptFilter === 'Todos') return PARAGUAY_DISTRICTS;
@@ -108,6 +135,7 @@ export default function App() {
       totalExposedHouses2026,
       liveHydro: liveHydroSummary,
       liveMap: liveMapSummary,
+      ineStats,
     });
     setExportFeedback('pdf');
     setTimeout(() => setExportFeedback(null), 2200);
@@ -122,6 +150,7 @@ export default function App() {
       totalExposedHouses2026,
       liveHydro: liveHydroSummary,
       liveMap: liveMapSummary,
+      ineStats,
     });
     setExportFeedback('txt');
     setTimeout(() => setExportFeedback(null), 2200);
@@ -242,6 +271,7 @@ export default function App() {
               [
                 {id: 'mapa', label: 'Mapa y Riesgo'},
                 {id: 'hidrologia', label: 'Hidrología en Vivo'},
+                {id: 'lluvia-cauces', label: 'Cruces y Lluvia DMH'},
                 {id: 'viviendas', label: 'Viviendas y Relieve'},
                 {id: 'gee', label: 'Código GEE'},
               ] as const
@@ -383,15 +413,25 @@ export default function App() {
             </div>
 
             <div className="border border-slate-200 bg-white rounded-lg px-4 py-3">
-              <div className="text-xs text-slate-500">Base de viviendas 2026</div>
-              <div className="text-xl font-mono font-bold text-red-700 mt-1">
-                {selectedDistrict.id === 'asuncion'
-                  ? `~${totalExposedHouses2026.toLocaleString('es-PY')}`
-                  : 'OBv3 + S2'}
+              <div className="text-xs text-slate-500">
+                Población INE 2022 {ineStats ? `· ${ineStats.totalDwellings.toLocaleString('es-PY')} viv.` : ''}
+              </div>
+              <div className="text-xl font-mono font-bold text-slate-900 mt-1">
+                {ineStats
+                  ? ineStats.populationTotal.toLocaleString('es-PY')
+                  : ineLoading
+                    ? '...'
+                    : selectedDistrict.id === 'asuncion'
+                      ? `~${totalExposedHouses2026.toLocaleString('es-PY')}`
+                      : 'OBv3 + S2'}
                 <span className="text-xs font-normal text-slate-500 ml-1.5">
-                  {selectedDistrict.id === 'asuncion'
-                    ? 'unidades'
-                    : 'conteo en GEE'}
+                  {ineStats
+                    ? liveMapSummary && liveMapSummary.estimatedPopAtRiskTotal > 0
+                      ? `hab. (${liveMapSummary.estimatedPopAtRiskTotal.toLocaleString('es-PY')} en riesgo)`
+                      : `hab. (${ineStats.personsPerTotalDwelling.toFixed(2)} h/v)`
+                    : selectedDistrict.id === 'asuncion'
+                      ? 'unidades'
+                      : 'conteo en GEE'}
                 </span>
               </div>
             </div>
@@ -888,8 +928,9 @@ export default function App() {
                 [
                   {id: 'mapa', label: '1. Mapa y Riesgo'},
                   {id: 'hidrologia', label: '2. Hidrología en Vivo'},
-                  {id: 'viviendas', label: '3. Viviendas y Relieve'},
-                  {id: 'gee', label: '4. Código Earth Engine'},
+                  {id: 'lluvia-cauces', label: '3. Cruces y Lluvia DMH'},
+                  {id: 'viviendas', label: '4. Viviendas y Relieve'},
+                  {id: 'gee', label: '5. Código Earth Engine'},
                 ] as const
               ).map((tab) => {
                 const isSelected = activeTab === tab.id;
@@ -973,6 +1014,16 @@ export default function App() {
               />
             </div>
 
+            {/* Tab 3: Crossing Seeds, Waterways & DMH Rainfall Time-to-Impact */}
+            <div className={activeTab === 'lluvia-cauces' ? 'block' : 'hidden'}>
+              <RainfallCrossingsPanel
+                district={selectedDistrict}
+                riverBaselineM={config.riverBaselineM}
+                liveHydro={liveHydroSummary}
+                isVisible={activeTab === 'lluvia-cauces'}
+              />
+            </div>
+
             {/* Tab 1: Interactive Satellite Map & Profile */}
             <section
               id="mapa-topografico"
@@ -990,6 +1041,7 @@ export default function App() {
                 showContours={config.includeContours}
                 showHousingPolygons={config.includeHousingPolygons2026}
                 liveHydro={liveHydroSummary}
+                ineStats={ineStats}
                 onLiveMapSummaryChange={setLiveMapSummary}
                 isVisible={activeTab === 'mapa'}
               />
@@ -1129,6 +1181,117 @@ export default function App() {
             {/* Tab 3: Exposed Housing Sectors & Elevation Zones */}
             {activeTab === 'viviendas' && (
               <div className="space-y-6">
+                {/* Combined INE Census 2022 + Open Buildings Calibration Card */}
+                <section className="border border-slate-200 bg-white rounded-lg overflow-hidden">
+                  <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-sm font-semibold text-slate-900">
+                        Población Oficial (INE Censo 2022) × Huellas Open Buildings · {selectedDistrict.name}
+                      </h2>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Calibración demográfica directa desde el Portal Geoestadístico del INE (código {ineStats?.districtCode ?? 'distrital'}) aplicada a las edificaciones del visor
+                      </p>
+                    </div>
+                    {ineStats && (
+                      <a
+                        href={ineStats.sourceUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-[11px] font-medium text-sky-700 hover:underline whitespace-nowrap"
+                      >
+                        Portal Geoestadístico INE ↗
+                      </a>
+                    )}
+                  </div>
+
+                  {ineStats ? (
+                    <div className="p-4 space-y-4">
+                      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+                        <div className="border border-slate-200 rounded-md p-3 bg-slate-50/70">
+                          <div className="text-slate-500">Población Total (INE 2022)</div>
+                          <div className="text-lg font-mono tabular-nums font-bold text-slate-900 mt-0.5">
+                            {ineStats.populationTotal.toLocaleString('es-PY')}
+                            <span className="text-[11px] font-normal text-slate-500 ml-1">hab.</span>
+                          </div>
+                          {ineStats.densityKm2 !== null && (
+                            <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                              {ineStats.densityKm2.toLocaleString('es-PY')} hab./km²
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="border border-slate-200 rounded-md p-3 bg-slate-50/70">
+                          <div className="text-slate-500">Viviendas INE (Tot. / Ocup.)</div>
+                          <div className="text-lg font-mono tabular-nums font-bold text-slate-900 mt-0.5">
+                            {ineStats.totalDwellings.toLocaleString('es-PY')}
+                          </div>
+                          <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                            {ineStats.occupiedDwellings.toLocaleString('es-PY')} ocup. ({ineStats.occupancyRatePct}%)
+                          </div>
+                        </div>
+
+                        <div className="border border-slate-200 rounded-md p-3 bg-slate-50/70">
+                          <div className="text-slate-500">Factor Censal Aplicado</div>
+                          <div className="text-lg font-mono tabular-nums font-bold text-sky-800 mt-0.5">
+                            {ineStats.personsPerTotalDwelling.toFixed(2)}
+                            <span className="text-[11px] font-normal text-slate-500 ml-1">hab./est.</span>
+                          </div>
+                          <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                            {ineStats.personsPerOccupiedDwelling.toFixed(2)} hab./viv. ocupada
+                          </div>
+                        </div>
+
+                        <div className="border border-slate-200 rounded-md p-3 bg-slate-50/70">
+                          <div className="text-slate-500">Vulnerabilidad Social (INE)</div>
+                          <div className="text-lg font-mono tabular-nums font-bold text-amber-700 mt-0.5">
+                            {ineStats.nbiPct !== null ? `${ineStats.nbiPct}%` : 'S/D'}
+                            <span className="text-[11px] font-normal text-slate-500 ml-1">NBI</span>
+                          </div>
+                          <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                            Hacinamiento: {ineStats.overcrowdingPct !== null ? `${ineStats.overcrowdingPct}%` : 'S/D'}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="border border-sky-200 bg-sky-50/60 rounded-md p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                        <div className="space-y-1">
+                          <div className="font-semibold text-slate-900">
+                            Cruce Activo en Visor ({liveMapSummary?.buildingsSourceLabel ?? 'Mapa Satelital'})
+                          </div>
+                          <div className="text-slate-600">
+                            {liveMapSummary && liveMapSummary.buildingsTotalCount > 0
+                              ? `${liveMapSummary.buildingsTotalCount.toLocaleString('es-PY')} huellas analizadas dentro de ${selectedDistrict.name}${
+                                  liveMapSummary.dwellingStockCoveragePct !== null
+                                    ? ` (${liveMapSummary.dwellingStockCoveragePct}% del stock total de viviendas INE)`
+                                    : ''
+                                }.`
+                              : 'Carga tu archivo Open Buildings (.shp / .geojson) en la pestaña Mapa Interactivo para cruzar hasta 40.000 huellas del distrito con el Censo INE 2022.'}
+                          </div>
+                        </div>
+                        {liveMapSummary && liveMapSummary.buildingsTotalCount > 0 && (
+                          <div className="shrink-0 text-left sm:text-right font-mono tabular-nums">
+                            <div className="text-sm font-bold text-red-700">
+                              ~{liveMapSummary.estimatedPopAtRiskTotal.toLocaleString('es-PY')} hab. en riesgo
+                            </div>
+                            <div className="text-[11px] text-slate-600">
+                              {liveMapSummary.buildingsAtRiskCount.toLocaleString('es-PY')} edif. Crítico/Alto
+                              {liveMapSummary.pctDistrictPopAtRisk !== null
+                                ? ` · ${liveMapSummary.pctDistrictPopAtRisk}% del distrito`
+                                : ''}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="p-4 text-xs text-slate-500">
+                      {ineLoading
+                        ? 'Consultando Portal Geoestadístico del INE (Censo 2022)...'
+                        : 'Sin respuesta temporal del Portal Geoestadístico del INE.'}
+                    </div>
+                  )}
+                </section>
+
                 <section
                   id="viviendas-2026"
                   className="border border-slate-200 bg-white rounded-lg overflow-hidden"
@@ -1356,9 +1519,11 @@ export default function App() {
                 </div>
               </div>
               <div>
-                <div className="text-slate-400">Factor Censal</div>
+                <div className="text-slate-400">Factor Censal INE</div>
                 <div className="text-base font-mono font-semibold text-white mt-0.5">
-                  3.8 hab/viv
+                  {ineStats
+                    ? `${ineStats.personsPerTotalDwelling.toFixed(2)} hab/viv`
+                    : 'Censo 2022'}
                 </div>
               </div>
             </div>
@@ -1386,7 +1551,7 @@ export default function App() {
                 <li>
                   DMH / DINAC Paraguay{' '}
                   <span className="block text-xs font-mono text-slate-400">
-                    Hidrometría fluvial oficial en vivo
+                    Hidrometría, EMAs, lluvia automática y avisos en vivo
                   </span>
                 </li>
                 <li>
@@ -1396,9 +1561,9 @@ export default function App() {
                   </span>
                 </li>
                 <li>
-                  Sentinel-1 SAR · Sentinel-2 · JRC{' '}
+                  Sentinel-1 SAR · Sentinel-2 L2A · JRC{' '}
                   <span className="block text-xs font-mono text-slate-400">
-                    JRC/GSW1_4 y lámina de agua sin nubes
+                    Máscara hídrica Nov vs Actual (Planetary Computer STAC)
                   </span>
                 </li>
               </ul>
@@ -1409,6 +1574,12 @@ export default function App() {
                 Catastro, Límites y Base Visual
               </h3>
               <ul className="space-y-2.5 text-slate-200">
+                <li>
+                  Portal Geoestadístico INE (Censo 2022){' '}
+                  <span className="block text-xs font-mono text-slate-400">
+                    portalgeoestad.ine.gov.py · Población, viviendas y NBI
+                  </span>
+                </li>
                 <li>
                   INE / DGEEC Paraguay{' '}
                   <span className="block text-xs font-mono text-slate-400">
@@ -1424,7 +1595,7 @@ export default function App() {
                 <li>
                   Google Open Buildings v3{' '}
                   <span className="block text-xs font-mono text-slate-400">
-                    Base 2026 + importación GeoJSON/CSV
+                    Base 2026 + importación .SHP / GeoJSON / CSV
                   </span>
                 </li>
                 <li>
@@ -1462,7 +1633,7 @@ export default function App() {
                 <li>
                   Población Expuesta Estimada{' '}
                   <span className="block text-xs font-mono text-slate-400">
-                    Viviendas críticas × 3.8 hab. promedio
+                    Open Buildings × factor censal INE distrital
                   </span>
                 </li>
                 <li>
@@ -1510,6 +1681,15 @@ export default function App() {
                     className="hover:text-white hover:underline underline-offset-4 transition-colors cursor-pointer text-left"
                   >
                     Generador de Código Earth Engine
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => openWorkspaceTab('lluvia-cauces')}
+                    className="hover:text-white hover:underline underline-offset-4 transition-colors cursor-pointer text-left"
+                  >
+                    Cruces, Cauces y Lluvia DMH
                   </button>
                 </li>
                 <li>
