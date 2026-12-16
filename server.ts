@@ -468,6 +468,7 @@ async function startServer() {
       res.json({
         source: 'DMH / DINAC Paraguay (Estaciones Convencionales)',
         sourceUrl: 'https://www.meteorologia.gov.py/nivel-rio/indexconvencional.php',
+        staleCache: false,
         ...data,
       });
     } catch (err) {
@@ -478,6 +479,7 @@ async function startServer() {
           stations: dmhCache.stations,
           fetchedAt: new Date(dmhCache.fetchedAt).toISOString(),
           cached: true,
+          staleCache: true,
         });
         return;
       }
@@ -1015,7 +1017,7 @@ async function startServer() {
     }
   });
 
-  // Sentinel-2 L2A STAC search & ESA SCL water tile proxy (November normal flow vs current water)
+  // Sentinel-2 L2A & Sentinel-1 RTC STAC search + tile proxies (-12m baseline vs current)
   interface S2SceneItemServer {
     id: string;
     mgrsTile: string;
@@ -1024,14 +1026,31 @@ async function startServer() {
     bbox: [number, number, number, number];
   }
 
+  interface S1SceneItemServer {
+    id: string;
+    orbitKey: string;
+    orbitState: string;
+    platform: string;
+    datetime: string;
+    bbox: [number, number, number, number];
+  }
+
   interface S2WaterScenesPayload {
     source: string;
+    baselineWindowLabel: string;
+    baselineDate: string | null;
+    baselineCloudPct: number | null;
+    baselineItems: S2SceneItemServer[];
     novemberDate: string | null;
     novemberCloudPct: number | null;
     novemberItems: S2SceneItemServer[];
     currentDate: string | null;
     currentCloudPct: number | null;
     currentItems: S2SceneItemServer[];
+    s1BaselineDate: string | null;
+    s1BaselineItems: S1SceneItemServer[];
+    s1CurrentDate: string | null;
+    s1CurrentItems: S1SceneItemServer[];
   }
 
   const s2ScenesCache = new Map<
@@ -1040,8 +1059,8 @@ async function startServer() {
   >();
   const S2_SCENES_TTL_MS = 2 * 60 * 60 * 1000;
 
-  const s2SclTileCache = new Map<string, {fetchedAt: number; buf: Buffer}>();
-  const S2_SCL_MAX_TILES = 300;
+  const satTileCache = new Map<string, {fetchedAt: number; buf: Buffer}>();
+  const SAT_MAX_TILES = 600;
 
   async function searchPcSentinel2Scenes(
     bbox: [number, number, number, number],
@@ -1065,7 +1084,7 @@ async function startServer() {
             collections: ['sentinel-2-l2a'],
             bbox,
             datetime: datetimeRange,
-            limit: 16,
+            limit: 24,
             query: {'eo:cloud_cover': {lt: maxCloud}},
           }),
         }
@@ -1103,16 +1122,18 @@ async function startServer() {
 
       items.sort((a, b) => {
         if (preferLatest) {
-          // Prefer low cloud (<10%) first, then latest date
           const aClear = a.cloud < 10 ? 0 : 1;
           const bClear = b.cloud < 10 ? 0 : 1;
           if (aClear !== bClear) return aClear - bClear;
           return b.datetime.localeCompare(a.datetime);
         }
+        // Baseline: prefer clear scenes (<10%) and closest to oldest edge (-12m)
+        const aClear = a.cloud < 10 ? 0 : 1;
+        const bClear = b.cloud < 10 ? 0 : 1;
+        if (aClear !== bClear) return aClear - bClear;
         return a.cloud - b.cloud;
       });
 
-      // Keep best 1 scene per MGRS tile (up to 4 tiles)
       const byTile = new Map<string, S2SceneItemServer>();
       for (const item of items) {
         if (!byTile.has(item.mgrsTile)) {
@@ -1121,6 +1142,81 @@ async function startServer() {
         if (byTile.size >= 4) break;
       }
       return Array.from(byTile.values());
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function searchPcSentinel1RtcScenes(
+    bbox: [number, number, number, number],
+    datetimeRange: string,
+    preferLatest: boolean
+  ): Promise<S1SceneItemServer[]> {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 14000);
+    try {
+      const resp = await fetch(
+        'https://planetarycomputer.microsoft.com/api/stac/v1/search',
+        {
+          method: 'POST',
+          signal: ctrl.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': 'GEO-Lab-Paraguay-Monitor/1.0',
+          },
+          body: JSON.stringify({
+            collections: ['sentinel-1-rtc'],
+            bbox,
+            datetime: datetimeRange,
+            limit: 18,
+          }),
+        }
+      );
+      if (!resp.ok) return [];
+      const json = (await resp.json()) as {
+        features?: Array<{
+          id: string;
+          bbox?: number[];
+          properties?: {
+            datetime?: string;
+            'sat:orbit_state'?: string;
+            'sat:relative_orbit'?: number;
+            platform?: string;
+          };
+        }>;
+      };
+      const items: S1SceneItemServer[] = (json.features ?? [])
+        .filter((f) => Array.isArray(f.bbox) && f.bbox.length >= 4)
+        .map((f) => ({
+          id: f.id,
+          orbitKey: `${f.properties?.['sat:orbit_state'] ?? 'unk'}-${f.properties?.['sat:relative_orbit'] ?? 0}`,
+          orbitState: String(f.properties?.['sat:orbit_state'] ?? 'descending'),
+          platform: String(f.properties?.platform ?? 'sentinel-1'),
+          datetime: f.properties?.datetime ?? '',
+          bbox: [
+            Number(f.bbox![0]),
+            Number(f.bbox![1]),
+            Number(f.bbox![2]),
+            Number(f.bbox![3]),
+          ],
+        }));
+
+      items.sort((a, b) =>
+        preferLatest
+          ? b.datetime.localeCompare(a.datetime)
+          : a.datetime.localeCompare(b.datetime)
+      );
+
+      const byOrbit = new Map<string, S1SceneItemServer>();
+      for (const item of items) {
+        if (!byOrbit.has(item.orbitKey)) {
+          byOrbit.set(item.orbitKey, item);
+        }
+        if (byOrbit.size >= 4) break;
+      }
+      return Array.from(byOrbit.values());
     } catch {
       return [];
     } finally {
@@ -1146,7 +1242,7 @@ async function startServer() {
 
     const lat = Number(latRaw.toFixed(2));
     const lon = Number(lonRaw.toFixed(2));
-    const cacheKey = `${lat},${lon}`;
+    const cacheKey = `v2:${lat},${lon}`;
     const now = Date.now();
     const hit = s2ScenesCache.get(cacheKey);
     if (hit && now - hit.fetchedAt < S2_SCENES_TTL_MS) {
@@ -1162,70 +1258,102 @@ async function startServer() {
     ];
 
     const nowDate = new Date();
-    const currentYear = nowDate.getUTCFullYear();
-    const novRange = `${currentYear}-11-01T00:00:00Z/${currentYear}-11-30T23:59:59Z`;
-    const curStart = new Date(now - 25 * 24 * 60 * 60 * 1000).toISOString();
-    const curRange = `${curStart}/${nowDate.toISOString()}`;
+    const base12mStart = new Date(nowDate);
+    base12mStart.setUTCMonth(base12mStart.getUTCMonth() - 12);
+    const base10mEnd = new Date(nowDate);
+    base10mEnd.setUTCMonth(base10mEnd.getUTCMonth() - 10);
+    const base9mEnd = new Date(nowDate);
+    base9mEnd.setUTCMonth(base9mEnd.getUTCMonth() - 9);
+    const minus45d = new Date(now - 45 * 24 * 60 * 60 * 1000);
+    const curStart = new Date(now - 25 * 24 * 60 * 60 * 1000);
 
-    let [novItems, curItems] = await Promise.all([
-      searchPcSentinel2Scenes(bbox, novRange, 28, false),
-      searchPcSentinel2Scenes(bbox, curRange, 28, true),
+    const s2BasePreferredRange = `${base12mStart.toISOString()}/${base10mEnd.toISOString()}`;
+    const s2CurRange = `${curStart.toISOString()}/${nowDate.toISOString()}`;
+    const s1BasePreferredRange = `${base12mStart.toISOString()}/${base9mEnd.toISOString()}`;
+    const s1CurRange = `${curStart.toISOString()}/${nowDate.toISOString()}`;
+
+    let [baseItems, curItems, s1BaseItems, s1CurItems] = await Promise.all([
+      searchPcSentinel2Scenes(bbox, s2BasePreferredRange, 28, false),
+      searchPcSentinel2Scenes(bbox, s2CurRange, 28, true),
+      searchPcSentinel1RtcScenes(bbox, s1BasePreferredRange, false),
+      searchPcSentinel1RtcScenes(bbox, s1CurRange, true),
     ]);
 
-    if (novItems.length === 0) {
-      const octNovRange = `${currentYear}-10-15T00:00:00Z/${currentYear}-11-30T23:59:59Z`;
-      novItems = await searchPcSentinel2Scenes(bbox, octNovRange, 55, false);
-    }
-    if (curItems.length === 0) {
-      const widerCurStart = new Date(now - 45 * 24 * 60 * 60 * 1000).toISOString();
-      curItems = await searchPcSentinel2Scenes(
-        bbox,
-        `${widerCurStart}/${nowDate.toISOString()}`,
-        55,
-        true
+    // Fallbacks within the -12m rolling baseline window and wider current window
+    const fallbackFetches: Array<Promise<void>> = [];
+    if (baseItems.length === 0) {
+      const full12mRange = `${base12mStart.toISOString()}/${minus45d.toISOString()}`;
+      fallbackFetches.push(
+        searchPcSentinel2Scenes(bbox, full12mRange, 45, false).then((items) => {
+          baseItems = items;
+        })
       );
     }
+    if (curItems.length === 0) {
+      const widerCurRange = `${minus45d.toISOString()}/${nowDate.toISOString()}`;
+      fallbackFetches.push(
+        searchPcSentinel2Scenes(bbox, widerCurRange, 55, true).then((items) => {
+          curItems = items;
+        })
+      );
+    }
+    if (s1BaseItems.length === 0) {
+      const full12mS1Range = `${base12mStart.toISOString()}/${minus45d.toISOString()}`;
+      fallbackFetches.push(
+        searchPcSentinel1RtcScenes(bbox, full12mS1Range, false).then((items) => {
+          s1BaseItems = items;
+        })
+      );
+    }
+    if (s1CurItems.length === 0) {
+      const widerCurS1Range = `${minus45d.toISOString()}/${nowDate.toISOString()}`;
+      fallbackFetches.push(
+        searchPcSentinel1RtcScenes(bbox, widerCurS1Range, true).then((items) => {
+          s1CurItems = items;
+        })
+      );
+    }
+    if (fallbackFetches.length > 0) {
+      await Promise.all(fallbackFetches);
+    }
+
+    const baseDate = baseItems[0]?.datetime ? baseItems[0].datetime.slice(0, 10) : null;
+    const baseCloud =
+      baseItems[0] !== undefined ? Number(baseItems[0].cloud.toFixed(1)) : null;
 
     const payload: S2WaterScenesPayload = {
-      source: 'Copernicus Sentinel-2 L2A (ESA SCL Agua)',
-      novemberDate: novItems[0]?.datetime ? novItems[0].datetime.slice(0, 10) : null,
-      novemberCloudPct:
-        novItems[0] !== undefined ? Number(novItems[0].cloud.toFixed(1)) : null,
-      novemberItems: novItems,
+      source: 'Copernicus Sentinel-2 L2A (MNDWI + QA SCL) & Sentinel-1 RTC (VV dB)',
+      baselineWindowLabel: 'Últimos 12 meses (-12m)',
+      baselineDate: baseDate,
+      baselineCloudPct: baseCloud,
+      baselineItems: baseItems,
+      novemberDate: baseDate,
+      novemberCloudPct: baseCloud,
+      novemberItems: baseItems,
       currentDate: curItems[0]?.datetime ? curItems[0].datetime.slice(0, 10) : null,
       currentCloudPct:
         curItems[0] !== undefined ? Number(curItems[0].cloud.toFixed(1)) : null,
       currentItems: curItems,
+      s1BaselineDate: s1BaseItems[0]?.datetime
+        ? s1BaseItems[0].datetime.slice(0, 10)
+        : null,
+      s1BaselineItems: s1BaseItems,
+      s1CurrentDate: s1CurItems[0]?.datetime
+        ? s1CurItems[0].datetime.slice(0, 10)
+        : null,
+      s1CurrentItems: s1CurItems,
     };
 
     s2ScenesCache.set(cacheKey, {fetchedAt: now, payload});
     res.json(payload);
   });
 
-  app.get('/api/geo/s2-scl/:z/:x/:y.png', async (req, res) => {
-    const z = Number.parseInt(req.params.z, 10);
-    const x = Number.parseInt(req.params.x, 10);
-    const y = Number.parseInt(req.params.y, 10);
-    const item = typeof req.query.item === 'string' ? req.query.item.trim() : '';
-
-    if (
-      !Number.isInteger(z) ||
-      !Number.isInteger(x) ||
-      !Number.isInteger(y) ||
-      z < 6 ||
-      z > 15 ||
-      x < 0 ||
-      y < 0 ||
-      x >= 1 << z ||
-      y >= 1 << z ||
-      !/^[A-Za-z0-9_-]{10,96}$/.test(item)
-    ) {
-      res.status(400).send('Invalid Sentinel-2 tile request');
-      return;
-    }
-
-    const cacheKey = `${item}:${z}/${x}/${y}`;
-    const hit = s2SclTileCache.get(cacheKey);
+  async function proxyPlanetaryTile(
+    cachePrefix: string,
+    upstreamUrl: string,
+    res: express.Response
+  ) {
+    const hit = satTileCache.get(cachePrefix);
     if (hit) {
       res.setHeader('Content-Type', 'image/png');
       res.setHeader('Cache-Control', 'public, max-age=86400');
@@ -1236,31 +1364,91 @@ async function startServer() {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 14000);
     try {
-      const upstreamUrl = `https://planetarycomputer.microsoft.com/api/data/v1/item/tiles/WebMercatorQuad/${z}/${x}/${y}.png?collection=sentinel-2-l2a&item=${encodeURIComponent(
-        item
-      )}&assets=SCL&rescale=0,255`;
       const upstream = await fetch(upstreamUrl, {
         signal: ctrl.signal,
         headers: {'User-Agent': 'GEO-Lab-Paraguay-Monitor/1.0'},
       });
       if (!upstream.ok) {
-        res.status(upstream.status).send('Sentinel-2 tile unavailable');
+        res.status(upstream.status).send('Satellite tile unavailable');
         return;
       }
       const buf = Buffer.from(await upstream.arrayBuffer());
-      if (s2SclTileCache.size >= S2_SCL_MAX_TILES) {
-        const oldestKey = s2SclTileCache.keys().next().value;
-        if (oldestKey) s2SclTileCache.delete(oldestKey);
+      if (satTileCache.size >= SAT_MAX_TILES) {
+        const oldestKey = satTileCache.keys().next().value;
+        if (oldestKey) satTileCache.delete(oldestKey);
       }
-      s2SclTileCache.set(cacheKey, {fetchedAt: Date.now(), buf});
+      satTileCache.set(cachePrefix, {fetchedAt: Date.now(), buf});
       res.setHeader('Content-Type', 'image/png');
       res.setHeader('Cache-Control', 'public, max-age=86400');
       res.send(buf);
     } catch {
-      res.status(502).send('Upstream Sentinel-2 tile error');
+      res.status(502).send('Upstream satellite tile error');
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  function validateTileParams(
+    req: express.Request
+  ): {z: number; x: number; y: number; item: string} | null {
+    const z = Number.parseInt(req.params.z, 10);
+    const x = Number.parseInt(req.params.x, 10);
+    const y = Number.parseInt(req.params.y, 10);
+    const item = typeof req.query.item === 'string' ? req.query.item.trim() : '';
+    if (
+      !Number.isInteger(z) ||
+      !Number.isInteger(x) ||
+      !Number.isInteger(y) ||
+      z < 6 ||
+      z > 15 ||
+      x < 0 ||
+      y < 0 ||
+      x >= 1 << z ||
+      y >= 1 << z ||
+      !/^[A-Za-z0-9_.-]{10,120}$/.test(item)
+    ) {
+      return null;
+    }
+    return {z, x, y, item};
+  }
+
+  app.get('/api/geo/s2-scl/:z/:x/:y.png', async (req, res) => {
+    const params = validateTileParams(req);
+    if (!params) {
+      res.status(400).send('Invalid Sentinel-2 SCL tile request');
+      return;
+    }
+    const {z, x, y, item} = params;
+    const upstreamUrl = `https://planetarycomputer.microsoft.com/api/data/v1/item/tiles/WebMercatorQuad/${z}/${x}/${y}.png?collection=sentinel-2-l2a&item=${encodeURIComponent(
+      item
+    )}&assets=SCL&rescale=0,255`;
+    await proxyPlanetaryTile(`scl:${item}:${z}/${x}/${y}`, upstreamUrl, res);
+  });
+
+  app.get('/api/geo/s2-mndwi/:z/:x/:y.png', async (req, res) => {
+    const params = validateTileParams(req);
+    if (!params) {
+      res.status(400).send('Invalid Sentinel-2 MNDWI tile request');
+      return;
+    }
+    const {z, x, y, item} = params;
+    const upstreamUrl = `https://planetarycomputer.microsoft.com/api/data/v1/item/tiles/WebMercatorQuad/${z}/${x}/${y}.png?collection=sentinel-2-l2a&item=${encodeURIComponent(
+      item
+    )}&expression=${encodeURIComponent('(B03-B11)/(B03+B11)')}&asset_as_band=true&rescale=-1,1`;
+    await proxyPlanetaryTile(`mndwi:${item}:${z}/${x}/${y}`, upstreamUrl, res);
+  });
+
+  app.get('/api/geo/s1-vv/:z/:x/:y.png', async (req, res) => {
+    const params = validateTileParams(req);
+    if (!params) {
+      res.status(400).send('Invalid Sentinel-1 VV tile request');
+      return;
+    }
+    const {z, x, y, item} = params;
+    const upstreamUrl = `https://planetarycomputer.microsoft.com/api/data/v1/item/tiles/WebMercatorQuad/${z}/${x}/${y}.png?collection=sentinel-1-rtc&item=${encodeURIComponent(
+      item
+    )}&assets=vv&rescale=0,0.08`;
+    await proxyPlanetaryTile(`s1vv:${item}:${z}/${x}/${y}`, upstreamUrl, res);
   });
 
   // Real building footprints (OpenStreetMap via Overpass) for Paraguay districts
@@ -1554,6 +1742,8 @@ async function startServer() {
     const west = Number(req.query.west);
     const north = Number(req.query.north);
     const east = Number(req.query.east);
+    const centerLatRaw = Number(req.query.centerLat);
+    const centerLonRaw = Number(req.query.centerLon);
 
     if (
       !Number.isFinite(south) ||
@@ -1571,17 +1761,34 @@ async function startServer() {
       return;
     }
 
-    // Clamp max search radius (~16 km half-span) so Overpass executes rapidly for any district
-    const midLat = (south + north) / 2;
-    const midLon = (west + east) / 2;
-    const halfLat = Math.min(0.145, Math.max(0.035, (north - south) / 2));
-    const halfLon = Math.min(0.145, Math.max(0.035, (east - west) / 2));
-    const qSouth = Number((midLat - halfLat).toFixed(3));
-    const qNorth = Number((midLat + halfLat).toFixed(3));
-    const qWest = Number((midLon - halfLon).toFixed(3));
-    const qEast = Number((midLon + halfLon).toFixed(3));
+    const hasFocusCenter =
+      Number.isFinite(centerLatRaw) &&
+      Number.isFinite(centerLonRaw) &&
+      centerLatRaw >= -28.5 &&
+      centerLatRaw <= -18.5 &&
+      centerLonRaw >= -63.5 &&
+      centerLonRaw <= -53.5;
 
-    const cacheKey = `${qSouth},${qWest},${qNorth},${qEast}`;
+    // Anchor high-detail query (all streams/canals + road bridges) on the main city when provided,
+    // so large rural districts (e.g. Concepción, Villa Hayes) never miss their urban center.
+    const focusLat = hasFocusCenter ? centerLatRaw : (south + north) / 2;
+    const focusLon = hasFocusCenter ? centerLonRaw : (west + east) / 2;
+    const halfLat = Math.min(0.145, Math.max(0.055, (north - south) / 2));
+    const halfLon = Math.min(0.145, Math.max(0.055, (east - west) / 2));
+    const qSouth = Number(Math.max(-28.45, focusLat - halfLat).toFixed(3));
+    const qNorth = Number(Math.min(-18.55, focusLat + halfLat).toFixed(3));
+    const qWest = Number(Math.max(-63.45, focusLon - halfLon).toFixed(3));
+    const qEast = Number(Math.min(-53.55, focusLon + halfLon).toFixed(3));
+
+    const isLargeDistrict = north - south > 0.3 || east - west > 0.3;
+    const fSouth = Number(Math.max(-28.45, south).toFixed(3));
+    const fNorth = Number(Math.min(-18.55, north).toFixed(3));
+    const fWest = Number(Math.max(-63.45, west).toFixed(3));
+    const fEast = Number(Math.min(-53.55, east).toFixed(3));
+
+    const cacheKey = isLargeDistrict
+      ? `${qSouth},${qWest},${qNorth},${qEast}|R:${fSouth},${fWest},${fNorth},${fEast}`
+      : `${qSouth},${qWest},${qNorth},${qEast}`;
     const now = Date.now();
     const hit = waterwaysCache.get(cacheKey);
     if (hit && now - hit.fetchedAt < WATERWAYS_CACHE_TTL_MS) {
@@ -1589,7 +1796,10 @@ async function startServer() {
       return;
     }
 
-    const query = `[out:json][timeout:14];(way["waterway"~"river|stream|canal|drain"](${qSouth},${qWest},${qNorth},${qEast});way["highway"~"motorway|trunk|primary|secondary|tertiary|residential"]["bridge"](${qSouth},${qWest},${qNorth},${qEast}););out 650 geom;`;
+    const districtRiversClause = isLargeDistrict
+      ? `way["waterway"="river"](${fSouth},${fWest},${fNorth},${fEast});`
+      : '';
+    const query = `[out:json][timeout:14];(way["waterway"~"river|stream|canal|drain"](${qSouth},${qWest},${qNorth},${qEast});way["highway"~"motorway|trunk|primary|secondary|tertiary|residential"]["bridge"](${qSouth},${qWest},${qNorth},${qEast});${districtRiversClause});out 900 geom;`;
 
     type OverpassEl = {
       id: number;
@@ -1764,7 +1974,14 @@ async function startServer() {
     }
 
     // 2. Waterway Confluences (where two distinct waterways meet within 35 m)
-    const wwSample = waterways.slice(0, 180);
+    // Prioritize waterways near the main city focus center so large rural rivers never crowd out urban confluences
+    const wwSample = [...waterways]
+      .sort(
+        (a, b) =>
+          Math.hypot(a.midLat - focusLat, a.midLon - focusLon) -
+          Math.hypot(b.midLat - focusLat, b.midLon - focusLon)
+      )
+      .slice(0, 320);
     for (let i = 0; i < wwSample.length; i++) {
       const a = wwSample[i];
       if (a.vertices.length < 2) continue;
@@ -1831,8 +2048,14 @@ async function startServer() {
           }
         }
       }
-      if (crossings.length >= 180) break;
+      if (crossings.length >= 220) break;
     }
+
+    crossings.sort(
+      (a, b) =>
+        Math.hypot(a.lat - focusLat, a.lon - focusLon) -
+        Math.hypot(b.lat - focusLat, b.lon - focusLon)
+    );
 
     const rios = waterways.filter((w) => w.category === 'rio').length;
     const arroyos = waterways.filter((w) => w.category === 'arroyo').length;
@@ -2208,6 +2431,105 @@ async function startServer() {
     }
   }
 
+  interface NasaPowerRainSummary {
+    source: string;
+    available: boolean;
+    accum7dMm: number;
+    accum14dMm: number;
+    maxDailyMm: number;
+    latestValidDate: string | null;
+    validDaysCount: number;
+    dailySeries: Array<{date: string; mm: number}>;
+  }
+
+  const nasaRainCache = new Map<
+    string,
+    {fetchedAt: number; payload: NasaPowerRainSummary}
+  >();
+  const NASA_RAIN_TTL_MS = 60 * 60 * 1000;
+
+  async function fetchNasaPowerRainfall(
+    lat: number,
+    lon: number
+  ): Promise<NasaPowerRainSummary> {
+    const key = `${lat.toFixed(2)},${lon.toFixed(2)}`;
+    const now = Date.now();
+    const hit = nasaRainCache.get(key);
+    if (hit && now - hit.fetchedAt < NASA_RAIN_TTL_MS) {
+      return hit.payload;
+    }
+
+    const end = new Date(now);
+    const start = new Date(now - 21 * 86400000);
+    const fmt = (d: Date) => d.toISOString().slice(0, 10).replace(/-/g, '');
+    const url = `https://power.larc.nasa.gov/api/temporal/daily/point?parameters=PRECTOTCORR&community=AG&longitude=${lon.toFixed(
+      4
+    )}&latitude=${lat.toFixed(4)}&start=${fmt(start)}&end=${fmt(end)}&format=JSON`;
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 11000);
+    try {
+      const resp = await fetch(url, {
+        signal: ctrl.signal,
+        headers: {'User-Agent': 'GEO-Lab-Paraguay-Monitor/1.0'},
+      });
+      if (!resp.ok) {
+        throw new Error(`NASA POWER HTTP ${resp.status}`);
+      }
+      const json = (await resp.json()) as {
+        properties?: {
+          parameter?: {
+            PRECTOTCORR?: Record<string, number>;
+          };
+        };
+      };
+      const rawMap = json.properties?.parameter?.PRECTOTCORR ?? {};
+      const validSeries = Object.entries(rawMap)
+        .filter(([, val]) => typeof val === 'number' && Number.isFinite(val) && val !== -999 && val >= 0)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([yyyymmdd, val]) => ({
+          date: `${yyyymmdd.slice(0, 4)}-${yyyymmdd.slice(4, 6)}-${yyyymmdd.slice(6, 8)}`,
+          mm: Number(val.toFixed(2)),
+        }));
+
+      const last14 = validSeries.slice(-14);
+      const last7 = validSeries.slice(-7);
+      const accum7dMm = Number(
+        last7.reduce((acc, d) => acc + d.mm, 0).toFixed(1)
+      );
+      const accum14dMm = Number(
+        last14.reduce((acc, d) => acc + d.mm, 0).toFixed(1)
+      );
+      const maxDailyMm = last14.reduce((m, d) => Math.max(m, d.mm), 0);
+
+      const payload: NasaPowerRainSummary = {
+        source: 'NASA POWER · GPM IMERG (PRECTOTCORR)',
+        available: last14.length > 0,
+        accum7dMm,
+        accum14dMm,
+        maxDailyMm: Number(maxDailyMm.toFixed(1)),
+        latestValidDate: last14[last14.length - 1]?.date ?? null,
+        validDaysCount: last14.length,
+        dailySeries: last14,
+      };
+      nasaRainCache.set(key, {fetchedAt: now, payload});
+      return payload;
+    } catch {
+      return {
+        source: 'NASA POWER · GPM IMERG (PRECTOTCORR)',
+        available: false,
+        accum7dMm: 0,
+        accum14dMm: 0,
+        maxDailyMm: 0,
+        latestValidDate: null,
+        validDaysCount: 0,
+        dailySeries: [],
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   app.get('/api/hydrology/dmh-rainfall', async (req, res) => {
     const latRaw = Number(req.query.lat);
     const lonRaw = Number(req.query.lon);
@@ -2227,9 +2549,10 @@ async function startServer() {
     }
 
     try {
-      const [bundle, hourlyAll] = await Promise.all([
+      const [bundle, hourlyAll, nasaRain] = await Promise.all([
         fetchDmhRainfallBundle(),
         fetchHourlyRainForecast(latRaw, lonRaw),
+        fetchNasaPowerRainfall(latRaw, lonRaw),
       ]);
 
       const normDept = normalizeText(deptRaw);
@@ -2328,7 +2651,7 @@ async function startServer() {
       );
 
       res.json({
-        source: 'DMH / DINAC Paraguay (EMAs + Precipitación Automática + Avisos) & Pronóstico Horario',
+        source: 'DMH / DINAC Paraguay (EMAs + Precipitación Automática + Avisos), Pronóstico Horario & NASA POWER GPM',
         sourceUrl: 'https://www.meteorologia.gov.py/emas/',
         updatedLocal: bundle.updatedLocal,
         fetchedAt: new Date(bundle.fetchedAt).toISOString(),
@@ -2336,6 +2659,7 @@ async function startServer() {
         nearestEmas,
         deptAccumStations,
         nationalAccumStations: activeAccumStations.slice(0, 12),
+        nasaRain,
         rainSummary: {
           isRainingNow,
           deptLiveRainMaxMm: Number(deptLiveRainMaxMm.toFixed(1)),

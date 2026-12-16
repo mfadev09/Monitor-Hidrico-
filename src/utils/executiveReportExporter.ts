@@ -8,6 +8,38 @@ import type {LiveHydroSummary} from '../components/HydrologyLivePanel';
 import type {LiveMapSummary} from '../components/AsuncionTopoCanvas';
 import type {GeeScriptConfig} from './geeScriptGenerator';
 import type {IneDistrictCensusStats} from './ineCensusClient';
+import type {SatelliteSensorMode} from './sentinelWaterLayer';
+
+export const LEGAL_DISCLAIMER_TEXT =
+  'AVISO LEGAL: Herramienta técnica de monitoreo y referencia hidroespacial. No constituye alerta oficial ni reemplaza los avisos emitidos por la DMH / DINAC o la Secretaría de Emergencia Nacional (SEN).';
+
+export interface SatelliteTelemetrySnapshot {
+  sensorMode: SatelliteSensorMode;
+  sensorLabel: string;
+  sourceLabel: string;
+  baselineWindowLabel: string;
+  baselineSceneIds: string[];
+  baselineDate: string | null;
+  baselineCloudPct: number | null;
+  currentSceneIds: string[];
+  currentDate: string | null;
+  currentCloudPct: number | null;
+  s1BaselineSceneIds: string[];
+  s1BaselineDate: string | null;
+  s1CurrentSceneIds: string[];
+  s1CurrentDate: string | null;
+  mndwiThreshold: number;
+  sarDbThreshold: number;
+  baseValidPct: number | null;
+  curValidPct: number | null;
+  comparablePct: number | null;
+  lowCoverageWarning: boolean;
+  baseWaterKm2: number | null;
+  curWaterKm2: number | null;
+  newExpansionKm2: number | null;
+  deltaAreaKm2: number | null;
+  deltaAreaPct: number | null;
+}
 
 export interface ExecutiveReportInput {
   config: GeeScriptConfig;
@@ -18,6 +50,7 @@ export interface ExecutiveReportInput {
   liveHydro: LiveHydroSummary;
   liveMap?: LiveMapSummary;
   ineStats?: IneDistrictCensusStats | null;
+  satelliteTelemetry?: SatelliteTelemetrySnapshot | null;
 }
 
 function slugifyFilename(name: string): string {
@@ -286,8 +319,10 @@ export function buildExecutiveReportText(input: ExecutiveReportInput): string {
   lines.push('- Índice IRI (0-100): 0,62·Cota + 0,23·Pendiente + 0,15·Crecida');
   lines.push('- Factor demográfico: Calibrado por distrito según Censo 2022 INE (Población / Viviendas totales)');
   lines.push(
-    '- Fuentes: NASA/USGS SRTM 30 m (SRTMGL1_003), AWS Terrarium, DMH/DINAC Paraguay, Copernicus GloFAS v4, Sentinel-1 SAR, Sentinel-2, JRC/GSW1_4, Portal Geoestadístico INE Paraguay (Censo 2022), INE/DGEEC (geoBoundaries ADM2), FAO GAUL 2015, Google Open Buildings v3 y OpenStreetMap.'
+    '- Fuentes: NASA/USGS SRTM 30 m (SRTMGL1_003), AWS Terrarium, DMH/DINAC Paraguay, Copernicus GloFAS v4, NASA POWER GPM, Sentinel-1 RTC, Sentinel-2 L2A, JRC/GSW1_4/YearlyHistory, Portal Geoestadístico INE Paraguay (Censo 2022), INE/DGEEC (geoBoundaries ADM2), FAO GAUL 2015, Google Open Buildings v3 y OpenStreetMap.'
   );
+  lines.push('');
+  lines.push(LEGAL_DISCLAIMER_TEXT);
   lines.push('================================================================================');
 
   return lines.join('\n');
@@ -716,14 +751,30 @@ export function exportExecutiveReportPdf(input: ExecutiveReportInput): void {
       ineStats
         ? `${ineStats.personsPerTotalDwelling.toFixed(2)} hab./estructura (${ineStats.personsPerOccupiedDwelling.toFixed(2)} hab./viv. ocupada)`
         : '~3,8 hab./vivienda'
-    } | Fuentes: NASA/USGS SRTM 30 m (SRTMGL1_003), AWS Terrarium, DMH/DINAC Paraguay, Copernicus GloFAS v4, Sentinel-1 SAR, Sentinel-2, JRC/GSW1_4, Portal Geoestadístico INE Paraguay (Censo 2022), INE/DGEEC (geoBoundaries ADM2), FAO GAUL 2015, Google Open Buildings v3 y OpenStreetMap.`
+    } | Fuentes: NASA/USGS SRTM 30 m (SRTMGL1_003), AWS Terrarium, DMH/DINAC Paraguay, Copernicus GloFAS v4, NASA POWER GPM, Sentinel-1 RTC, Sentinel-2 L2A, JRC/GSW1_4/YearlyHistory, Portal Geoestadístico INE Paraguay (Censo 2022), INE/DGEEC (geoBoundaries ADM2), FAO GAUL 2015, Google Open Buildings v3 y OpenStreetMap.`
   );
   const methLines = doc.splitTextToSize(methText, contentWidth - 2);
-  ensureSpace(methLines.length * 4 + 4);
+  ensureSpace(methLines.length * 4 + 16);
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7.8);
   doc.setTextColor(71, 85, 105);
   doc.text(methLines, marginX + 1, y);
+  y += methLines.length * 4 + 4;
+
+  // Legal Disclaimer Box
+  const discLines = doc.splitTextToSize(
+    sanitizePdfText(LEGAL_DISCLAIMER_TEXT),
+    contentWidth - 6
+  );
+  const discBoxH = discLines.length * 3.8 + 5;
+  ensureSpace(discBoxH + 2);
+  doc.setFillColor(255, 251, 235);
+  doc.setDrawColor(252, 211, 77);
+  doc.roundedRect(marginX, y, contentWidth, discBoxH, 1.2, 1.2, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.5);
+  doc.setTextColor(146, 64, 14);
+  doc.text(discLines, marginX + 3, y + 4.2);
 
   // Page Footers on every page
   const totalPages = doc.getNumberOfPages();
@@ -732,11 +783,11 @@ export function exportExecutiveReportPdf(input: ExecutiveReportInput): void {
     doc.setDrawColor(226, 232, 240);
     doc.line(marginX, pageHeight - 12, pageWidth - marginX, pageHeight - 12);
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.5);
+    doc.setFontSize(7.2);
     doc.setTextColor(100, 116, 139);
     doc.text(
       sanitizePdfText(
-        `Monitor Hídrico Paraguay · Agencia Espacial del Paraguay (AEP) · GEO Lab`
+        `Monitor Hídrico Paraguay · AEP GEO Lab · Ref. técnica (no constituye alerta oficial DMH/SEN)`
       ),
       marginX,
       pageHeight - 7.5
@@ -752,4 +803,120 @@ export function exportExecutiveReportPdf(input: ExecutiveReportInput): void {
   const slug = slugifyFilename(district.name || activeDistrictName);
   const dateStamp = formatFileDateStamp();
   doc.save(`resumen-ejecutivo-${slug}-${dateStamp}.pdf`);
+}
+
+function escapeCsvCell(
+  val: string | number | boolean | null | undefined
+): string {
+  const raw = val === null || val === undefined ? '' : String(val);
+  if (/[",\r\n]/.test(raw)) {
+    return `"${raw.replace(/"/g, '""')}"`;
+  }
+  return raw;
+}
+
+export interface SatelliteMetadataCsvInput {
+  district: ParaguayDistrict;
+  activeDistrictName: string;
+  liveHydro: LiveHydroSummary;
+  satelliteTelemetry?: SatelliteTelemetrySnapshot | null;
+  mndwiThreshold: number;
+  sarDbThreshold: number;
+}
+
+export function exportSatelliteMetadataCsv(
+  input: SatelliteMetadataCsvInput
+): void {
+  const {
+    district,
+    activeDistrictName,
+    liveHydro,
+    satelliteTelemetry: sat,
+    mndwiThreshold,
+    sarDbThreshold,
+  } = input;
+
+  const headers = [
+    'distrito',
+    'departamento',
+    'modo_sensor',
+    'fuente',
+    'ventana_base',
+    'escena_base_ids',
+    'fecha_base',
+    'escena_actual_ids',
+    'fecha_actual',
+    's1_escena_base_ids',
+    's1_fecha_base',
+    's1_escena_actual_ids',
+    's1_fecha_actual',
+    'umbral_mndwi',
+    'umbral_sar_db',
+    'nubes_base_pct',
+    'nubes_actual_pct',
+    'cobertura_valida_base_pct',
+    'cobertura_valida_actual_pct',
+    'cobertura_comparable_pct',
+    'alerta_cobertura_menor_85',
+    'agua_base_km2',
+    'agua_actual_km2',
+    'expansion_nueva_km2',
+    'delta_area_inundada_km2',
+    'delta_area_inundada_pct',
+    'estacion_dmh',
+    'lectura_dmh_m',
+    'variacion_dmh_24h_cm',
+    'estado_dmh',
+    'fecha_exportacion_iso',
+    'aviso_legal',
+  ];
+
+  const row = [
+    activeDistrictName,
+    district.department,
+    sat?.sensorLabel ?? 'Sentinel-2 MNDWI',
+    sat?.sourceLabel ??
+      'Copernicus Sentinel-2 L2A (MNDWI + QA SCL) & Sentinel-1 RTC (VV dB)',
+    sat?.baselineWindowLabel ?? 'Últimos 12 meses (-12m)',
+    sat?.baselineSceneIds.join(' | ') ?? '',
+    sat?.baselineDate ?? '',
+    sat?.currentSceneIds.join(' | ') ?? '',
+    sat?.currentDate ?? '',
+    sat?.s1BaselineSceneIds.join(' | ') ?? '',
+    sat?.s1BaselineDate ?? '',
+    sat?.s1CurrentSceneIds.join(' | ') ?? '',
+    sat?.s1CurrentDate ?? '',
+    (sat?.mndwiThreshold ?? mndwiThreshold).toFixed(2),
+    (sat?.sarDbThreshold ?? sarDbThreshold).toFixed(1),
+    sat?.baselineCloudPct ?? '',
+    sat?.currentCloudPct ?? '',
+    sat?.baseValidPct ?? '',
+    sat?.curValidPct ?? '',
+    sat?.comparablePct ?? '',
+    sat ? (sat.lowCoverageWarning ? 'SI (<85%)' : 'NO (>=85%)') : '',
+    sat?.baseWaterKm2 ?? '',
+    sat?.curWaterKm2 ?? '',
+    sat?.newExpansionKm2 ?? '',
+    sat?.deltaAreaKm2 ?? '',
+    sat?.deltaAreaPct ?? '',
+    liveHydro.dmhStation ?? '',
+    liveHydro.dmhLevelM ?? '',
+    liveHydro.dmhVariationCm ?? '',
+    liveHydro.dmhAlertStatus ?? '',
+    new Date().toISOString(),
+    LEGAL_DISCLAIMER_TEXT,
+  ];
+
+  const csvBody =
+    headers.map(escapeCsvCell).join(',') +
+    '\r\n' +
+    row.map(escapeCsvCell).join(',') +
+    '\r\n';
+
+  const slug = slugifyFilename(district.name || activeDistrictName);
+  const dateStamp = formatFileDateStamp();
+  const blob = new Blob(['\uFEFF' + csvBody], {
+    type: 'text/csv;charset=utf-8',
+  });
+  triggerBlobDownload(blob, `metadatos-satelitales-${slug}-${dateStamp}.csv`);
 }

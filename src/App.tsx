@@ -1,13 +1,28 @@
 import {useEffect, useMemo, useState} from 'react';
-import {ArrowUpRight, Check, Copy, FileDown, FileText, RotateCcw, SlidersHorizontal, Waves} from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  Check,
+  Copy,
+  Download,
+  FileDown,
+  FileText,
+  RotateCcw,
+  SlidersHorizontal,
+  Waves,
+} from 'lucide-react';
 import {AsuncionTopoCanvas, LiveMapSummary} from './components/AsuncionTopoCanvas';
 import {GeeCodeViewer} from './components/GeeCodeViewer';
 import {HydrologyLivePanel, LiveHydroSummary} from './components/HydrologyLivePanel';
 import {RainfallCrossingsPanel} from './components/RainfallCrossingsPanel';
 import {
+  LEGAL_DISCLAIMER_TEXT,
+  type SatelliteTelemetrySnapshot,
   exportExecutiveReportPdf,
   exportExecutiveReportTxt,
+  exportSatelliteMetadataCsv,
 } from './utils/executiveReportExporter';
+import type {SatelliteSensorMode} from './utils/sentinelWaterLayer';
 import {
   fetchIneDistrictStats,
   type IneDistrictCensusStats,
@@ -40,7 +55,10 @@ export default function App() {
   const [liveMapSummary, setLiveMapSummary] = useState<LiveMapSummary | undefined>(undefined);
   const [ineStats, setIneStats] = useState<IneDistrictCensusStats | null>(null);
   const [ineLoading, setIneLoading] = useState<boolean>(false);
-  const [exportFeedback, setExportFeedback] = useState<'pdf' | 'txt' | null>(null);
+  const [exportFeedback, setExportFeedback] = useState<'pdf' | 'txt' | 'csv' | null>(null);
+  const [sensorMode, setSensorMode] = useState<SatelliteSensorMode>('s2-mndwi');
+  const [satelliteTelemetry, setSatelliteTelemetry] =
+    useState<SatelliteTelemetrySnapshot | null>(null);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('mapa');
 
   const openWorkspaceTab = (tab: WorkspaceTab) => {
@@ -151,8 +169,22 @@ export default function App() {
       liveHydro: liveHydroSummary,
       liveMap: liveMapSummary,
       ineStats,
+      satelliteTelemetry,
     });
     setExportFeedback('txt');
+    setTimeout(() => setExportFeedback(null), 2200);
+  };
+
+  const handleExportSatelliteCsv = () => {
+    exportSatelliteMetadataCsv({
+      district: selectedDistrict,
+      activeDistrictName,
+      liveHydro: liveHydroSummary,
+      satelliteTelemetry,
+      mndwiThreshold: config.mndwiThreshold,
+      sarDbThreshold: config.sarDbThreshold,
+    });
+    setExportFeedback('csv');
     setTimeout(() => setExportFeedback(null), 2200);
   };
 
@@ -371,6 +403,23 @@ export default function App() {
                   <>
                     <FileText className="w-3.5 h-3.5" aria-hidden="true" />
                     Exportar TXT
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={handleExportSatelliteCsv}
+                className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-sky-900 bg-sky-50 hover:bg-sky-100 border border-sky-300 rounded-md transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-600"
+              >
+                {exportFeedback === 'csv' ? (
+                  <>
+                    <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                    CSV descargado
+                  </>
+                ) : (
+                  <>
+                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                    CSV Satelital
                   </>
                 )}
               </button>
@@ -1043,6 +1092,18 @@ export default function App() {
                 liveHydro={liveHydroSummary}
                 ineStats={ineStats}
                 onLiveMapSummaryChange={setLiveMapSummary}
+                sensorMode={sensorMode}
+                onSensorModeChange={setSensorMode}
+                mndwiThreshold={config.mndwiThreshold}
+                onMndwiThresholdChange={(val) =>
+                  setConfig((prev) => ({...prev, mndwiThreshold: val}))
+                }
+                sarDbThreshold={config.sarDbThreshold}
+                onSarDbThresholdChange={(val) =>
+                  setConfig((prev) => ({...prev, sarDbThreshold: val}))
+                }
+                onSatelliteTelemetryChange={setSatelliteTelemetry}
+                onExportSatelliteCsv={handleExportSatelliteCsv}
                 isVisible={activeTab === 'mapa'}
               />
             </section>
@@ -1171,6 +1232,94 @@ export default function App() {
                       />
                       <span>Exportar GeoTIFF + Polígonos GeoJSON</span>
                     </label>
+                  </div>
+
+                  {/* Synced MNDWI & SAR Threshold Controls */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-slate-200 text-xs">
+                    <div className="p-3 rounded border border-slate-200 bg-slate-50/70 space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <label
+                          htmlFor="gee-mndwi-slider"
+                          className="font-semibold text-slate-800"
+                        >
+                          Umbral MNDWI Sentinel-2 (sincronizado con visor)
+                        </label>
+                        <span className="font-mono font-bold text-sky-800">
+                          {config.mndwiThreshold >= 0 ? '+' : ''}
+                          {config.mndwiThreshold.toFixed(2)}
+                        </span>
+                      </div>
+                      <input
+                        id="gee-mndwi-slider"
+                        type="range"
+                        min="-0.20"
+                        max="0.30"
+                        step="0.02"
+                        value={config.mndwiThreshold}
+                        onChange={(e) =>
+                          setConfig((prev) => ({
+                            ...prev,
+                            mndwiThreshold: parseFloat(e.target.value),
+                          }))
+                        }
+                        className="w-full accent-sky-700 cursor-pointer"
+                      />
+                      <div className="flex justify-between text-[11px] font-mono text-slate-500">
+                        <span>-0.20 (más agua turbia)</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConfig((prev) => ({...prev, mndwiThreshold: 0.0}))
+                          }
+                          className="text-sky-700 hover:underline cursor-pointer"
+                        >
+                          Default 0.00
+                        </button>
+                        <span>+0.30 (estricto)</span>
+                      </div>
+                    </div>
+
+                    <div className="p-3 rounded border border-slate-200 bg-slate-50/70 space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <label
+                          htmlFor="gee-sar-slider"
+                          className="font-semibold text-slate-800"
+                        >
+                          Umbral Radar Sentinel-1 SAR VV (sincronizado)
+                        </label>
+                        <span className="font-mono font-bold text-sky-800">
+                          {config.sarDbThreshold.toFixed(1)} dB
+                        </span>
+                      </div>
+                      <input
+                        id="gee-sar-slider"
+                        type="range"
+                        min="-20.0"
+                        max="-12.0"
+                        step="0.5"
+                        value={config.sarDbThreshold}
+                        onChange={(e) =>
+                          setConfig((prev) => ({
+                            ...prev,
+                            sarDbThreshold: parseFloat(e.target.value),
+                          }))
+                        }
+                        className="w-full accent-sky-700 cursor-pointer"
+                      />
+                      <div className="flex justify-between text-[11px] font-mono text-slate-500">
+                        <span>-20.0 dB (estricto)</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConfig((prev) => ({...prev, sarDbThreshold: -16.0}))
+                          }
+                          className="text-sky-700 hover:underline cursor-pointer"
+                        >
+                          Default -16.0 dB
+                        </button>
+                        <span>-12.0 dB (más área)</span>
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -1454,6 +1603,11 @@ export default function App() {
                 </section>
               </div>
             )}
+            {/* Legal Disclaimer Strip */}
+            <div className="px-4 py-2.5 border border-amber-200 bg-amber-50/80 rounded-lg text-[11px] text-amber-900 flex items-center gap-2">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" aria-hidden="true" />
+              <span>{LEGAL_DISCLAIMER_TEXT}</span>
+            </div>
           </div>
         </div>
       </main>
@@ -1561,9 +1715,15 @@ export default function App() {
                   </span>
                 </li>
                 <li>
-                  Sentinel-1 SAR · Sentinel-2 L2A · JRC{' '}
+                  Sentinel-1 RTC · Sentinel-2 L2A · JRC 5a{' '}
                   <span className="block text-xs font-mono text-slate-400">
-                    Máscara hídrica Nov vs Actual (Planetary Computer STAC)
+                    MNDWI + QA SCL &amp; SAR VV dB (-12m vs Actual) · Planetary Computer
+                  </span>
+                </li>
+                <li>
+                  NASA POWER GPM{' '}
+                  <span className="block text-xs font-mono text-slate-400">
+                    Precipitación satelital diaria PRECTOTCORR (7d / 14d)
                   </span>
                 </li>
               </ul>
@@ -1705,14 +1865,19 @@ export default function App() {
             </div>
           </div>
 
-          {/* Bottom Copyright & Meta */}
-          <div className="pt-6 pb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-400">
-            <span>
-              © 2026 Agencia Espacial del Paraguay (AEP) · GEO Lab
-            </span>
+          {/* Bottom Copyright & Legal Disclaimer */}
+          <div className="pt-6 pb-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs text-slate-400">
+            <div className="space-y-1">
+              <span>
+                © 2026 Agencia Espacial del Paraguay (AEP) · GEO Lab
+              </span>
+              <p className="text-[11px] text-amber-300/90">
+                Herramienta técnica de monitoreo y referencia hidroespacial. No constituye alerta oficial (DMH / SEN).
+              </p>
+            </div>
             <div className="flex flex-wrap items-center gap-x-5 gap-y-1 font-mono">
               <span>Asunción, Paraguay</span>
-              <span>Base cartográfica oficial & satélite abierto</span>
+              <span>Base cartográfica oficial &amp; satélite abierto</span>
             </div>
           </div>
 

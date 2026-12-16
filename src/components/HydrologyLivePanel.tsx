@@ -32,6 +32,7 @@ interface DmhResponse {
   stations: DmhStationReading[];
   fetchedAt: string;
   cached: boolean;
+  staleCache?: boolean;
 }
 
 interface GlofasPoint {
@@ -63,6 +64,7 @@ export interface LiveHydroSummary {
   dmhVariationCm?: number | null;
   dmhAlertStatus?: string;
   dmhEstimatedWaterMsnm?: number | null;
+  dmhStaleCache?: boolean;
   glofasDischargeM3s?: number | null;
   glofasForecastPeakM3s?: number | null;
   glofasTodayDate?: string;
@@ -293,6 +295,7 @@ export const HydrologyLivePanel: React.FC<HydrologyLivePanelProps> = ({
       dmhVariationCm: activeStation?.variationCm ?? null,
       dmhAlertStatus: activeStation?.alertStatus,
       dmhEstimatedWaterMsnm: activeStation?.estimatedWaterMsnm ?? null,
+      dmhStaleCache: Boolean(dmhData?.staleCache),
       glofasDischargeM3s: glofasData?.currentDischargeM3s ?? null,
       glofasForecastPeakM3s: glofasData?.forecastPeakM3s ?? null,
       glofasTodayDate: glofasData?.todayDate,
@@ -300,7 +303,7 @@ export const HydrologyLivePanel: React.FC<HydrologyLivePanelProps> = ({
         ? `${glofasData.gridLat.toFixed(3)}, ${glofasData.gridLon.toFixed(3)}`
         : undefined,
     });
-  }, [activeStation, glofasData, onLiveSummaryChange]);
+  }, [activeStation, dmhData?.staleCache, glofasData, onLiveSummaryChange]);
 
   const dischargeDeltaPct = useMemo(() => {
     if (
@@ -375,6 +378,22 @@ export const HydrologyLivePanel: React.FC<HydrologyLivePanelProps> = ({
                 </select>
               )}
             </div>
+
+            {dmhData?.staleCache && (
+              <div className="px-3 py-1.5 rounded border border-amber-300 bg-amber-50 text-[11px] text-amber-900 flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" aria-hidden="true" />
+                <span>
+                  Portal DMH temporalmente inaccesible — mostrando caché de respaldo (
+                  {dmhData.fetchedAt
+                    ? new Date(dmhData.fetchedAt).toLocaleString('es-PY', {
+                        dateStyle: 'short',
+                        timeStyle: 'short',
+                      })
+                    : 'lectura previa'}
+                  ).
+                </span>
+              </div>
+            )}
 
             {dmhLoading && !dmhData ? (
               <div className="p-4 border border-slate-200 rounded-md bg-slate-50 text-xs text-slate-500">

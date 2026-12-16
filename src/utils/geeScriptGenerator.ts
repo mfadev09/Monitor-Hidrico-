@@ -19,6 +19,8 @@ export interface GeeScriptConfig {
   includeSentinel1Flood: boolean;
   riverBaselineM: number;
   liveRiverNote?: string;
+  mndwiThreshold: number;
+  sarDbThreshold: number;
   includeHillshade: boolean;
   includeSlope: boolean;
   includeContours: boolean;
@@ -78,6 +80,8 @@ export const DEFAULT_GEE_CONFIG: GeeScriptConfig = {
   includeHousingPolygons2026: true,
   includeSentinel1Flood: true,
   riverBaselineM: 54,
+  mndwiThreshold: 0.0,
+  sarDbThreshold: -16.0,
   includeHillshade: true,
   includeSlope: true,
   includeContours: true,
@@ -139,8 +143,10 @@ export function generateGeeScript(config: GeeScriptConfig): string {
   const lines: string[] = [
     '// ============================================================================',
     headerTitle,
-    '// Datasets: FAO/GAUL/2015/level2 · USGS/SRTMGL1_003 · JRC/GSW1_4 · Open Buildings v3 · Sentinel-2 · Sentinel-1 SAR',
+    '// Datasets: FAO/GAUL/2015/level2 · USGS/SRTMGL1_003 · JRC/GSW1_4/YearlyHistory · Open Buildings v3 · Sentinel-2 · Sentinel-1 SAR',
+    `// Umbrales sincronizados: MNDWI >= ${config.mndwiThreshold.toFixed(2)} · SAR VV <= ${config.sarDbThreshold.toFixed(1)} dB`,
     ...(config.liveRiverNote ? [`// Calibración hidrométrica: ${config.liveRiverNote}`] : []),
+    '// AVISO LEGAL: Herramienta técnica de monitoreo y referencia satelital. NO constituye alerta oficial (DMH / SEN).',
     '// Plataforma: Google Earth Engine (JavaScript API)',
     '// ============================================================================',
     '',
@@ -287,7 +293,19 @@ export function generateGeeScript(config: GeeScriptConfig): string {
 
   if (config.includeFloodRiskIndex || config.includeSentinel1Flood) {
     lines.push(
-      "var jrcAgua = ee.Image('JRC/GSW1_4/GlobalSurfaceWater').select('occurrence').unmask(0).clip(aoi);",
+      '// Agua histórica permanente vs estacional (JRC YearlyHistory últimos 5 años, year >= 2017)',
+      "var jrcYearly = ee.ImageCollection('JRC/GSW1_4/YearlyHistory')",
+      '  .filterBounds(aoi)',
+      "  .filter(ee.Filter.gte('year', 2017))",
+      "  .sort('year', false)",
+      '  .limit(5);',
+      'var jrcPermanente = jrcYearly.map(function(img) {',
+      "  return img.select('waterClass').eq(3);",
+      '}).mean().gte(0.5).unmask(0).clip(aoi);',
+      'var jrcEstacional = jrcYearly.map(function(img) {',
+      "  return img.select('waterClass').eq(2);",
+      '}).mean().gte(0.4).and(jrcPermanente.not()).unmask(0).clip(aoi);',
+      'var jrcAguaHistorica = jrcPermanente.or(jrcEstacional).clip(aoi);',
       ''
     );
   }
@@ -298,7 +316,7 @@ export function generateGeeScript(config: GeeScriptConfig): string {
       `var cotaRio = ${riverBase}; // Cota de referencia local (m s.n.m.)`,
       "var alturaSobreRio = dem.subtract(cotaRio).rename('altura_sobre_rio');",
       '',
-      'var mascaraCuerpoAgua = jrcAgua.gte(15);',
+      'var mascaraCuerpoAgua = jrcAguaHistorica;',
       '// Radio 50 px (~1500 m) para optimizar memoria en fastDistanceTransform',
       'var distAguaM = mascaraCuerpoAgua.fastDistanceTransform(50).sqrt().multiply(30).clip(aoi);',
       '',
@@ -327,6 +345,50 @@ export function generateGeeScript(config: GeeScriptConfig): string {
     );
   }
 
+  if (config.includeHousingPolygons2026 || config.includeSentinel1Flood) {
+    lines.push(
+      '// 5. SENTINEL-2 L2A (MÁSCARA QA60 + SCL COMPLETA Y COBERTURA VÁLIDA >= 85%)',
+      'var mascaraQaS2 = function(img) {',
+      "  var qa = img.select('QA60');",
+      "  var scl = img.select('SCL');",
+      '  var qaOk = qa.bitwiseAnd(1 << 10).eq(0).and(qa.bitwiseAnd(1 << 11).eq(0));',
+      '  // Descarta clases SCL 0 (sin datos), 1 (saturado), 3 (sombra), 8-9 (nubes), 10 (cirros), 11 (nieve)',
+      '  var sclOk = scl.eq(2).or(scl.gte(4).and(scl.lte(7)));',
+      "  return img.select(['B3', 'B4', 'B8', 'B11']).updateMask(qaOk.and(sclOk)).divide(10000);",
+      '};',
+      '',
+      'var fechaFinS2 = ee.Date(Date.now());',
+      "var fechaInicioS2 = fechaFinS2.advance(-45, 'day');",
+      "var s2Col = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')",
+      '  .filterBounds(aoi)',
+      '  .filterDate(fechaInicioS2, fechaFinS2)',
+      "  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 35))",
+      "  .select(['B3', 'B4', 'B8', 'B11', 'QA60', 'SCL'])",
+      "  .sort('CLOUDY_PIXEL_PERCENTAGE')",
+      '  .limit(12);',
+      '',
+      'var s2Actual = ee.Image(ee.Algorithms.If(',
+      '  s2Col.size().gt(0),',
+      '  s2Col.map(mascaraQaS2).median().clip(aoi),',
+      "  ee.Image.constant([0.05, 0.1, 0.2, 0.2]).rename(['B3', 'B4', 'B8', 'B11']).clip(aoi)",
+      '));',
+      '',
+      'var s2CoberturaStats = s2Actual.select(\'B3\').mask().unmask(0).multiply(100).reduceRegion({',
+      '  reducer: ee.Reducer.mean(), geometry: aoi, scale: 30, maxPixels: 1e9, tileScale: 8, bestEffort: true',
+      '});',
+      "var s2ValidPct = ee.Number(ee.Algorithms.If(s2CoberturaStats.contains('B3'), s2CoberturaStats.get('B3'), 0));",
+      "print('=== CONTROL DE CALIDAD SENTINEL-2 (QA60 + SCL) ===');",
+      "print('Cobertura válida AOI (%):', s2ValidPct);",
+      "print('Alerta cobertura:', ee.Algorithms.If(s2ValidPct.lt(85), 'ALERTA: Cobertura válida < 85% — priorizar fusión SAR Sentinel-1', 'OK (>= 85% área válida)'));",
+      '',
+      `var mndwiUmbral = ${config.mndwiThreshold.toFixed(2)}; // Sincronizado con visor web`,
+      "var mndwiActual = s2Actual.normalizedDifference(['B3', 'B11']).rename('mndwi');",
+      "var aguaS2Mndwi = mndwiActual.gte(mndwiUmbral).selfMask().rename('agua_mndwi');",
+      "Map.addLayer(aguaS2Mndwi, {palette: ['#38bdf8']}, 'Agua Sentinel-2 MNDWI (>= ' + mndwiUmbral + ')', false, 0.65);",
+      ''
+    );
+  }
+
   if (config.includeHousingPolygons2026) {
     const critMaskExpr = config.includeFloodRiskIndex
       ? 'riesgoClases.eq(4)'
@@ -339,31 +401,9 @@ export function generateGeeScript(config: GeeScriptConfig): string {
       : `dem.gte(${modElevM})`;
 
     lines.push(
-      '// 5. POLÍGONOS DE VIVIENDAS EN PELIGRO (BASE 2026: SENTINEL-2 + OPEN BUILDINGS v3 OPTIMIZADO)',
-      'var mascaraNubesS2 = function(img) {',
-      "  var qa = img.select('QA60');",
-      '  var mask = qa.bitwiseAnd(1 << 10).eq(0).and(qa.bitwiseAnd(1 << 11).eq(0));',
-      "  return img.select(['B4', 'B8', 'B11']).updateMask(mask).divide(10000);",
-      '};',
-      '',
-      'var fechaFinS2 = ee.Date(Date.now());',
-      "var fechaInicioS2 = fechaFinS2.advance(-150, 'day');",
-      "var s2Col = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')",
-      '  .filterBounds(aoi)',
-      '  .filterDate(fechaInicioS2, fechaFinS2)',
-      "  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 25))",
-      "  .select(['B4', 'B8', 'B11', 'QA60'])",
-      "  .sort('CLOUDY_PIXEL_PERCENTAGE')",
-      '  .limit(12);',
-      '',
-      'var s2_2026 = ee.Image(ee.Algorithms.If(',
-      '  s2Col.size().gt(0),',
-      '  s2Col.map(mascaraNubesS2).median().clip(aoi),',
-      "  ee.Image.constant([0.1, 0.2, 0.2]).rename(['B4', 'B8', 'B11']).clip(aoi)",
-      '));',
-      '',
-      "var ndbi2026 = s2_2026.normalizedDifference(['B11', 'B8']).rename('ndbi_2026');",
-      "var ndvi2026 = s2_2026.normalizedDifference(['B8', 'B4']).rename('ndvi_2026');",
+      '// 5A. POLÍGONOS DE VIVIENDAS EN PELIGRO (BASE 2026: SENTINEL-2 + OPEN BUILDINGS v3 OPTIMIZADO)',
+      "var ndbi2026 = s2Actual.normalizedDifference(['B11', 'B8']).rename('ndbi_2026');",
+      "var ndvi2026 = s2Actual.normalizedDifference(['B8', 'B4']).rename('ndvi_2026');",
       'var huellaUrbana2026 = ndbi2026.gt(-0.02).and(ndvi2026.lt(0.28)).selfMask();',
       `var zonaPeligroUrbano2026 = dem.lt(${highElevM}).and(dem.gt(${(config.riverBaselineM + 0.2).toFixed(1)})).and(huellaUrbana2026).selfMask();`,
       '',
@@ -401,16 +441,22 @@ export function generateGeeScript(config: GeeScriptConfig): string {
 
   if (config.includeSentinel1Flood) {
     lines.push(
-      '// 5B. DETECCIÓN DE CRECIDA EN TIEMPO REAL CON RADAR SENTINEL-1 (SAR — SIN NUBES)',
+      '// 5B. DETECCIÓN DE CRECIDA EN TIEMPO REAL CON RADAR SENTINEL-1 SAR (QA + PENDIENTE < 12°)',
       'var fechaFinSar = ee.Date(Date.now());',
       "var fechaInicioSar = fechaFinSar.advance(-45, 'day');",
+      '',
+      'var qaSentinel1 = function(img) {',
+      "  var angle = img.select('angle');",
+      '  var angleMask = angle.gte(29).and(angle.lte(46));',
+      "  return img.select('VV').updateMask(angleMask);",
+      '};',
       '',
       "var s1Col = ee.ImageCollection('COPERNICUS/S1_GRD')",
       '  .filterBounds(aoi)',
       '  .filterDate(fechaInicioSar, fechaFinSar)',
       "  .filter(ee.Filter.eq('instrumentMode', 'IW'))",
       "  .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV'))",
-      "  .select('VV')",
+      '  .map(qaSentinel1)',
       "  .sort('system:time_start', false)",
       '  .limit(8);',
       '',
@@ -419,9 +465,11 @@ export function generateGeeScript(config: GeeScriptConfig): string {
       '  s1Col.median().clip(aoi),',
       "  ee.Image.constant(-10).rename('VV').clip(aoi)",
       '));',
-      "var s1Suavizado = s1Reciente.focal_median(50, 'circle', 'meters');",
-      "var aguaSentinel1 = s1Suavizado.lt(-16).selfMask().rename('agua_sar');",
-      'var expansionCrecidaSar = aguaSentinel1.and(jrcAgua.lt(50)).selfMask();',
+      "var s1Suavizado = s1Reciente.focal_median(50, 'circle', 'meters').updateMask(pendiente.lt(12));",
+      `var sarDbUmbral = ${config.sarDbThreshold.toFixed(1)}; // Sincronizado con visor web`,
+      "var aguaSentinel1 = s1Suavizado.lt(sarDbUmbral).selfMask().rename('agua_sar');",
+      'var aguaFusionActual = aguaS2Mndwi.unmask(0).or(aguaSentinel1.unmask(0)).selfMask();',
+      'var expansionCrecidaSar = aguaFusionActual.and(jrcAguaHistorica.not()).selfMask();',
       '',
       'var areaInundadaSarKm2 = expansionCrecidaSar.multiply(ee.Image.pixelArea()).divide(1e6).reduceRegion({',
       '  reducer: ee.Reducer.sum(),',
@@ -432,20 +480,22 @@ export function generateGeeScript(config: GeeScriptConfig): string {
       '  bestEffort: true',
       '});',
       '',
-      "print('=== DETECCIÓN SENTINEL-1 SAR (ÚLTIMAS 8 ESCENAS) ===');",
-      "print('Escenas Sentinel-1 procesadas:', s1Col.size());",
-      "print('Área de expansión de crecida nueva (km²):', areaInundadaSarKm2);",
+      "print('=== DETECCIÓN SENTINEL-1 SAR + JRC 5 AÑOS (YEARLY HISTORY >= 2017) ===');",
+      "print('Escenas Sentinel-1 QA procesadas:', s1Col.size());",
+      "print('Área de expansión nueva sobre agua permanente/estacional JRC (km²):', areaInundadaSarKm2);",
       '',
-      "Map.addLayer(s1Suavizado, {min: -25, max: 0}, 'Radar Sentinel-1 VV (dB)', false);",
+      "Map.addLayer(jrcPermanente.selfMask(), {palette: ['#1d4ed8']}, 'JRC Agua Permanente (5 años >= 2017)', false, 0.65);",
+      "Map.addLayer(jrcEstacional.selfMask(), {palette: ['#3b82f6']}, 'JRC Agua Estacional (5 años >= 2017)', false, 0.50);",
+      "Map.addLayer(s1Suavizado, {min: -25, max: 0}, 'Radar Sentinel-1 VV QA + Pendiente <12° (dB)', false);",
       "Map.addLayer(aguaSentinel1, {palette: ['#0284c7']}, 'Lámina de agua actual (Sentinel-1 SAR)', false, 0.55);",
-      "Map.addLayer(expansionCrecidaSar, {palette: ['#7c3aed']}, 'Expansión de crecida reciente (Sentinel-1 SAR)', true, 0.72);"
+      "Map.addLayer(expansionCrecidaSar, {palette: ['#7c3aed']}, 'Expansión nueva (Fusión S1+S2 fuera de JRC 5a)', true, 0.72);"
     );
 
     if (config.includeHousingPolygons2026) {
       lines.push(
         '',
         'var vivSarImg = edificiosRaster.updateMask(expansionCrecidaSar);',
-        "Map.addLayer(vivSarImg, {palette: ['#7c3aed']}, 'Viviendas tocadas por crecida SAR actual', true);"
+        "Map.addLayer(vivSarImg, {palette: ['#7c3aed']}, 'Viviendas tocadas por expansión nueva (S1+S2)', true);"
       );
     }
 
@@ -730,7 +780,7 @@ export function generateGeeScript(config: GeeScriptConfig): string {
       `  {color: '#ca8a04', texto: 'Riesgo Moderado (${highElevM} - ${modElevM} m)'},`,
       `  {color: '#00c896', texto: 'Zona Segura · Riesgo Bajo (> ${modElevM} m)'}` +
         (config.includeSentinel1Flood
-          ? `,\n  {color: '#7c3aed', texto: 'Expansión crecida actual (Radar Sentinel-1)'}`
+          ? `,\n  {color: '#7c3aed', texto: 'Expansión nueva (Fusión S1+S2 fuera JRC 5a)'}`
           : ''),
       '];',
       'itemsLeyenda.forEach(function(item) {',
@@ -739,6 +789,7 @@ export function generateGeeScript(config: GeeScriptConfig): string {
       '  fila.add(ui.Label({value: item.texto, style: {fontSize: "11px", color: "#334155"}}));',
       '  leyenda.add(fila);',
       '});',
+      "leyenda.add(ui.Label({value: 'Herramienta técnica de monitoreo y referencia. NO constituye alerta oficial (DMH / SEN).', style: {fontSize: '10px', color: '#b45309', margin: '6px 0 0 0'}}));",
       'Map.add(leyenda);',
       ''
     );

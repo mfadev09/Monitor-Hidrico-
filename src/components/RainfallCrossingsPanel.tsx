@@ -138,6 +138,16 @@ interface DmhRainfallResponse {
     accum72hMm: number;
     maxProb48h: number;
   };
+  nasaRain?: {
+    source: string;
+    available: boolean;
+    accum7dMm: number;
+    accum14dMm: number;
+    maxDailyMm: number;
+    latestValidDate: string | null;
+    validDaysCount: number;
+    dailySeries: Array<{date: string; precipMm: number}>;
+  };
   hourlyForecast: DmhHourlyPoint[];
 }
 
@@ -223,6 +233,8 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
   const [basemap, setBasemap] = useState<'osm' | 'esri'>('osm');
   const [rainScenario, setRainScenario] = useState<RainScenario>('live');
   const [selectedCrossingId, setSelectedCrossingId] = useState<string | null>(null);
+  const [focusScope, setFocusScope] = useState<'city' | 'district'>('city');
+  const [isLargeDistrict, setIsLargeDistrict] = useState<boolean>(false);
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -230,6 +242,7 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
   const boundaryLayerRef = useRef<L.LayerGroup | null>(null);
   const waterwayLayerRef = useRef<L.LayerGroup | null>(null);
   const crossingLayerRef = useRef<L.LayerGroup | null>(null);
+  const districtBoundsRef = useRef<L.LatLngBounds | null>(null);
   const lastDistrictIdRef = useRef<string>('');
 
   const fallbackBoundary = useMemo(
@@ -306,8 +319,14 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
     const qWest = west - pad;
     const qEast = east + pad;
 
-    // Prefetch real Terrarium elevation tiles for crossing elevation sampling
-    prefetchTerrariumBounds(qSouth, qNorth, qWest, qEast, 12)
+    // Prefetch real Terrarium elevation tiles centered on the main city first so urban crossings get exact DEM
+    prefetchTerrariumBounds(
+      district.lat - 0.14,
+      district.lat + 0.14,
+      district.lon - 0.14,
+      district.lon + 0.14,
+      12
+    )
       .then(() => setTerrariumVersion((v) => v + 1))
       .catch(() => {});
 
@@ -315,7 +334,9 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
       const wwResp = await fetch(
         `/api/geo/waterways?south=${qSouth.toFixed(4)}&west=${qWest.toFixed(
           4
-        )}&north=${qNorth.toFixed(4)}&east=${qEast.toFixed(4)}`
+        )}&north=${qNorth.toFixed(4)}&east=${qEast.toFixed(4)}&centerLat=${district.lat.toFixed(
+          5
+        )}&centerLon=${district.lon.toFixed(5)}`
       );
       const wwJson = (await wwResp.json()) as WaterwaysResponse & {error?: string};
       if (!wwResp.ok || wwJson.error) {
@@ -431,10 +452,12 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
           ? 0.75
           : 1.0;
 
-    // Antecedent moisture saturation reduces time before runoff starts pooling
+    // Antecedent moisture saturation (DMH live + NASA POWER GPM 7d) reduces runoff delay
+    const nasa7dMm = rainData?.nasaRain?.available ? rainData.nasaRain.accum7dMm : 0;
+    const effectiveAntecedentMm = antecedentRainMm + nasa7dMm * 0.35;
     const soilWetnessFactor = Math.max(
-      0.65,
-      1 - Math.min(0.35, antecedentRainMm * 0.015)
+      0.55,
+      1 - Math.min(0.45, effectiveAntecedentMm * 0.012)
     );
 
     const computeTiming = (
@@ -607,6 +630,7 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
     districtCrossings,
     district,
     rainData,
+    rainData?.nasaRain?.accum7dMm,
     rainScenario,
     riverBaselineM,
     liveHydro?.dmhAlertStatus,
@@ -714,9 +738,26 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
       bounds = poly.getBounds();
     }
 
+    districtBoundsRef.current = bounds;
+    const large =
+      bounds !== null &&
+      bounds.isValid() &&
+      (bounds.getNorth() - bounds.getSouth() > 0.35 ||
+        bounds.getEast() - bounds.getWest() > 0.35);
+    setIsLargeDistrict(large);
+
     if (lastDistrictIdRef.current !== district.id) {
       lastDistrictIdRef.current = district.id;
-      if (bounds && bounds.isValid()) {
+      setFocusScope('city');
+      if (large) {
+        map.fitBounds(
+          [
+            [district.lat - 0.085, district.lon - 0.095],
+            [district.lat + 0.085, district.lon + 0.095],
+          ],
+          {padding: [18, 18], maxZoom: 13}
+        );
+      } else if (bounds && bounds.isValid()) {
         map.fitBounds(bounds, {padding: [18, 18], maxZoom: 13});
       } else {
         map.setView([district.lat, district.lon], 12);
@@ -803,6 +844,79 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
   );
 
   const summary = rainData?.rainSummary;
+  const nasaRain = rainData?.nasaRain;
+
+  const floodThresholds = useMemo(() => {
+    const val1h = Math.max(
+      summary?.peakRateMmH ?? 0,
+      rainScenario === 'live' ? 0 : rainScenario
+    );
+    const val24h = Math.max(
+      summary?.accum24hMm ?? 0,
+      summary?.deptLiveRainMaxMm ?? 0,
+      summary?.nearestEmaRainMm ?? 0
+    );
+    const val72h = summary?.accum72hMm ?? 0;
+    const valGpm7d = nasaRain?.available ? nasaRain.accum7dMm : 0;
+
+    const makeItem = (
+      id: string,
+      label: string,
+      sub: string,
+      value: number,
+      limit: number,
+      unit: string,
+      available = true
+    ) => {
+      const ratio = available ? value / limit : 0;
+      const status = !available
+        ? 'Sin dato'
+        : value >= limit
+          ? 'Superado'
+          : ratio >= 0.7
+            ? 'En vigilancia'
+            : 'Normal';
+      return {id, label, sub, value, limit, unit, available, status};
+    };
+
+    return [
+      makeItem(
+        '1h',
+        'Tormenta 1 hora',
+        'Umbral raudal urbano (>= 25 mm/h)',
+        val1h,
+        25,
+        'mm/h'
+      ),
+      makeItem(
+        '24h',
+        'Acumulado 24 horas',
+        'Crecida rápida arroyos (>= 60 mm)',
+        val24h,
+        60,
+        'mm'
+      ),
+      makeItem(
+        '72h',
+        'Acumulado 72 horas',
+        'Saturación subcuenca (>= 100 mm)',
+        val72h,
+        100,
+        'mm'
+      ),
+      makeItem(
+        'gpm7d',
+        'NASA GPM 7 días',
+        nasaRain?.latestValidDate
+          ? `Base suelo hasta ${nasaRain.latestValidDate} (>= 120 mm)`
+          : 'Lluvia antecedente satelital (>= 120 mm)',
+        valGpm7d,
+        120,
+        'mm',
+        Boolean(nasaRain?.available)
+      ),
+    ];
+  }, [summary, nasaRain, rainScenario]);
 
   return (
     <div className="space-y-6">
@@ -938,6 +1052,78 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
             </div>
           </div>
         </div>
+
+        {/* NASA GPM Satellite Rainfall (7d / 14d) + 4 Flood Threshold Crossings */}
+        <div className="border border-slate-200 rounded-md bg-slate-50/60 p-3.5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div>
+              <span className="font-semibold text-slate-900">
+                Cruce de Umbrales de Crecida (DMH + NASA POWER GPM Satelital)
+              </span>
+              <span className="block text-[11px] text-slate-500">
+                El acumulado satelital de 7 días calibra la saturación previa del suelo en el tiempo hasta afectación.
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums text-[11px] bg-white border border-slate-200 rounded px-2.5 py-1.5">
+              <span>
+                NASA GPM 7d:{' '}
+                <strong className="text-sky-800">
+                  {nasaRain?.available ? `${nasaRain.accum7dMm.toFixed(1)} mm` : 'S/D'}
+                </strong>
+              </span>
+              <span className="text-slate-300">|</span>
+              <span>
+                14d:{' '}
+                <strong className="text-slate-900">
+                  {nasaRain?.available ? `${nasaRain.accum14dMm.toFixed(1)} mm` : 'S/D'}
+                </strong>
+              </span>
+              {nasaRain?.latestValidDate && (
+                <>
+                  <span className="text-slate-300">|</span>
+                  <span className="text-slate-500">
+                    Dato válido: {nasaRain.latestValidDate}
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+            {floodThresholds.map((th) => {
+              const badgeCls =
+                th.status === 'Superado'
+                  ? 'bg-red-100 text-red-800 border-red-300'
+                  : th.status === 'En vigilancia'
+                    ? 'bg-amber-100 text-amber-800 border-amber-300'
+                    : th.status === 'Sin dato'
+                      ? 'bg-slate-100 text-slate-600 border-slate-300'
+                      : 'bg-emerald-50 text-emerald-800 border-emerald-200';
+              return (
+                <div
+                  key={th.id}
+                  className="bg-white border border-slate-200 rounded-md p-2.5 space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-900">{th.label}</span>
+                    <span
+                      className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border whitespace-nowrap ${badgeCls}`}
+                    >
+                      {th.status}
+                    </span>
+                  </div>
+                  <div className="text-base font-mono tabular-nums font-bold text-slate-900">
+                    {th.available ? `${th.value.toFixed(1)} ${th.unit}` : 'S/D'}
+                    <span className="text-[11px] font-normal text-slate-500 ml-1">
+                      / {th.limit} {th.unit}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-500">{th.sub}</div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
       </section>
 
       {/* Section 1: Interactive Map of Crossing Seeds, Rivers, Streams & Creeks */}
@@ -968,7 +1154,32 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
             ))}
           </div>
 
-          <div className="flex items-center gap-1.5 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            {isLargeDistrict && (
+              <button
+                type="button"
+                onClick={() => {
+                  const map = mapRef.current;
+                  if (!map) return;
+                  if (focusScope === 'city' && districtBoundsRef.current?.isValid()) {
+                    setFocusScope('district');
+                    map.fitBounds(districtBoundsRef.current, {padding: [18, 18], maxZoom: 13});
+                  } else {
+                    setFocusScope('city');
+                    map.fitBounds(
+                      [
+                        [district.lat - 0.085, district.lon - 0.095],
+                        [district.lat + 0.085, district.lon + 0.095],
+                      ],
+                      {padding: [18, 18], maxZoom: 13}
+                    );
+                  }
+                }}
+                className="px-2.5 py-1 rounded border border-sky-300 bg-sky-50 text-sky-900 hover:bg-sky-100 font-medium cursor-pointer whitespace-nowrap"
+              >
+                {focusScope === 'city' ? 'Ver distrito completo' : 'Centrar ciudad principal'}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setBasemap('osm')}
@@ -1378,6 +1589,13 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
           </div>
         </div>
       </section>
+
+      <div className="px-4 py-2.5 border border-amber-200 bg-amber-50/80 rounded-lg text-[11px] text-amber-900 flex items-center gap-2">
+        <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" aria-hidden="true" />
+        <span>
+          <strong>Nota técnica:</strong> Los tiempos de concentración y umbrales combinados (DMH + NASA POWER GPM) son cálculos técnicos de monitoreo y referencia. <strong>No constituyen alerta oficial (DMH / SEN).</strong>
+        </span>
+      </div>
     </div>
   );
 };

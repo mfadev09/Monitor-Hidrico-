@@ -5,7 +5,15 @@ import booleanPointInPolygon from '@turf/boolean-point-in-polygon';
 import bbox from '@turf/bbox';
 import distance from '@turf/distance';
 import type {Feature, MultiPolygon, Polygon} from 'geojson';
-import {Droplets, Layers, LocateFixed, Upload, X} from 'lucide-react';
+import {
+  AlertTriangle,
+  Download,
+  Droplets,
+  Layers,
+  LocateFixed,
+  Upload,
+  X,
+} from 'lucide-react';
 import {
   ASUNCION_LANDMARKS,
   AsuncionLandmark,
@@ -45,8 +53,11 @@ import {
 import {
   SentinelWaterOverlayLayer,
   type S2WaterScenesResponse,
+  type SatelliteSensorMode,
+  type SatelliteWaterMetrics,
   type SatelliteWaterViewMode,
 } from '../utils/sentinelWaterLayer';
+import type {SatelliteTelemetrySnapshot} from '../utils/executiveReportExporter';
 
 export interface LiveMapSummary {
   activePointLabel: string;
@@ -85,6 +96,14 @@ interface AsuncionTopoCanvasProps {
   liveHydro?: LiveHydroSummary;
   ineStats?: IneDistrictCensusStats | null;
   onLiveMapSummaryChange?: (summary: LiveMapSummary) => void;
+  sensorMode?: SatelliteSensorMode;
+  onSensorModeChange?: (mode: SatelliteSensorMode) => void;
+  mndwiThreshold?: number;
+  onMndwiThresholdChange?: (val: number) => void;
+  sarDbThreshold?: number;
+  onSarDbThresholdChange?: (val: number) => void;
+  onSatelliteTelemetryChange?: (telemetry: SatelliteTelemetrySnapshot) => void;
+  onExportSatelliteCsv?: () => void;
   isVisible?: boolean;
 }
 
@@ -340,6 +359,14 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
   liveHydro,
   ineStats,
   onLiveMapSummaryChange,
+  sensorMode,
+  onSensorModeChange,
+  mndwiThreshold,
+  onMndwiThresholdChange,
+  sarDbThreshold,
+  onSarDbThresholdChange,
+  onSatelliteTelemetryChange,
+  onExportSatelliteCsv,
   isVisible = true,
 }) => {
   const mapWrapperRef = useRef<HTMLDivElement | null>(null);
@@ -366,8 +393,22 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
   const [showSatelliteWater, setShowSatelliteWater] = useState<boolean>(true);
   const [satWaterMode, setSatWaterMode] =
     useState<SatelliteWaterViewMode>('both');
+  const [localSensorMode, setLocalSensorMode] =
+    useState<SatelliteSensorMode>('s2-mndwi');
+  const [localMndwiThreshold, setLocalMndwiThreshold] = useState<number>(0.0);
+  const [localSarDbThreshold, setLocalSarDbThreshold] = useState<number>(-16.0);
+  const satSensorMode = sensorMode ?? localSensorMode;
+  const setSatSensorMode = onSensorModeChange ?? setLocalSensorMode;
+  const activeMndwiThreshold = mndwiThreshold ?? localMndwiThreshold;
+  const setActiveMndwiThreshold =
+    onMndwiThresholdChange ?? setLocalMndwiThreshold;
+  const activeSarDbThreshold = sarDbThreshold ?? localSarDbThreshold;
+  const setActiveSarDbThreshold =
+    onSarDbThresholdChange ?? setLocalSarDbThreshold;
+
   const [s2Scenes, setS2Scenes] = useState<S2WaterScenesResponse | null>(null);
   const [s2ScenesLoading, setS2ScenesLoading] = useState<boolean>(false);
+  const [satMetrics, setSatMetrics] = useState<SatelliteWaterMetrics | null>(null);
   const [selectedPoint, setSelectedPoint] = useState<InspectedPoint>({
     lat: district.lat,
     lon: district.lon,
@@ -591,17 +632,24 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
     ]
   );
 
-  // Preload zoom-12 Terrarium SRTM tiles for the district bounds so profile & instant reads use real DEM
+  // Preload zoom-12 Terrarium SRTM tiles for the main city core & district bounds so profile & instant reads use real DEM
   useEffect(() => {
     let alive = true;
     const [west, south, east, north] = activeBbox;
-    prefetchTerrariumBounds(south, north, west, east, 12).then(() => {
+    const citySouth = Math.max(south, district.lat - 0.14);
+    const cityNorth = Math.min(north, district.lat + 0.14);
+    const cityWest = Math.max(west, district.lon - 0.14);
+    const cityEast = Math.min(east, district.lon + 0.14);
+    Promise.all([
+      prefetchTerrariumBounds(citySouth, cityNorth, cityWest, cityEast, 12),
+      prefetchTerrariumBounds(south, north, west, east, 12),
+    ]).then(() => {
       if (alive) setRealTerrariumTick((t) => t + 1);
     });
     return () => {
       alive = false;
     };
-  }, [activeBbox]);
+  }, [activeBbox, district.lat, district.lon]);
 
   // Initialize Leaflet map once
   useEffect(() => {
@@ -645,13 +693,19 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
       {
         enabled: showSatelliteWater,
         viewMode: satWaterMode,
-        novItems: s2Scenes?.novemberItems ?? [],
+        sensorMode: satSensorMode,
+        mndwiThreshold: activeMndwiThreshold,
+        sarDbThreshold: activeSarDbThreshold,
+        novItems: s2Scenes?.baselineItems ?? s2Scenes?.novemberItems ?? [],
         curItems: s2Scenes?.currentItems ?? [],
+        s1BaseItems: s2Scenes?.s1BaselineItems ?? [],
+        s1CurItems: s2Scenes?.s1CurrentItems ?? [],
       },
       {
         opacity: 0.88,
         zIndex: 310,
-      }
+      },
+      (metrics) => setSatMetrics(metrics)
     ).addTo(map);
 
     const vectorGroup = L.layerGroup().addTo(map);
@@ -760,17 +814,82 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
     };
   }, [showSatelliteWater, mapCenterLat, mapCenterLon]);
 
-  // Update Sentinel-2 water comparison layer
+  // Update Sentinel-2 / Sentinel-1 water comparison layer
   useEffect(() => {
     const layer = sentinelWaterLayerRef.current;
     if (!layer) return;
     layer.updateConfig({
       enabled: showSatelliteWater,
       viewMode: satWaterMode,
-      novItems: s2Scenes?.novemberItems ?? [],
+      sensorMode: satSensorMode,
+      mndwiThreshold: activeMndwiThreshold,
+      sarDbThreshold: activeSarDbThreshold,
+      novItems: s2Scenes?.baselineItems ?? s2Scenes?.novemberItems ?? [],
       curItems: s2Scenes?.currentItems ?? [],
+      s1BaseItems: s2Scenes?.s1BaselineItems ?? [],
+      s1CurItems: s2Scenes?.s1CurrentItems ?? [],
     });
-  }, [showSatelliteWater, satWaterMode, s2Scenes]);
+  }, [
+    showSatelliteWater,
+    satWaterMode,
+    satSensorMode,
+    activeMndwiThreshold,
+    activeSarDbThreshold,
+    s2Scenes,
+  ]);
+
+  // Emit satellite telemetry snapshot up for header CSV export
+  useEffect(() => {
+    if (!onSatelliteTelemetryChange) return;
+    const sensorLabel =
+      satSensorMode === 's2-mndwi'
+        ? 'Sentinel-2 L2A (MNDWI + QA SCL)'
+        : satSensorMode === 's1-sar'
+          ? 'Sentinel-1 RTC (Radar VV dB)'
+          : 'Fusión Sentinel-1 + Sentinel-2';
+    const baseItems = s2Scenes?.baselineItems ?? s2Scenes?.novemberItems ?? [];
+    const curItems = s2Scenes?.currentItems ?? [];
+    const s1Base = s2Scenes?.s1BaselineItems ?? [];
+    const s1Cur = s2Scenes?.s1CurrentItems ?? [];
+    onSatelliteTelemetryChange({
+      sensorMode: satSensorMode,
+      sensorLabel,
+      sourceLabel:
+        s2Scenes?.source ??
+        'Copernicus Sentinel-2 L2A (MNDWI + QA SCL) & Sentinel-1 RTC (VV dB)',
+      baselineWindowLabel:
+        s2Scenes?.baselineWindowLabel ?? 'Últimos 12 meses (-12m)',
+      baselineSceneIds: baseItems.map((i) => i.id),
+      baselineDate: s2Scenes?.baselineDate ?? s2Scenes?.novemberDate ?? null,
+      baselineCloudPct:
+        s2Scenes?.baselineCloudPct ?? s2Scenes?.novemberCloudPct ?? null,
+      currentSceneIds: curItems.map((i) => i.id),
+      currentDate: s2Scenes?.currentDate ?? null,
+      currentCloudPct: s2Scenes?.currentCloudPct ?? null,
+      s1BaselineSceneIds: s1Base.map((i) => i.id),
+      s1BaselineDate: s2Scenes?.s1BaselineDate ?? null,
+      s1CurrentSceneIds: s1Cur.map((i) => i.id),
+      s1CurrentDate: s2Scenes?.s1CurrentDate ?? null,
+      mndwiThreshold: activeMndwiThreshold,
+      sarDbThreshold: activeSarDbThreshold,
+      baseValidPct: satMetrics?.baseValidPct ?? null,
+      curValidPct: satMetrics?.curValidPct ?? null,
+      comparablePct: satMetrics?.comparablePct ?? null,
+      lowCoverageWarning: satMetrics?.lowCoverageWarning ?? false,
+      baseWaterKm2: satMetrics?.baseWaterKm2 ?? null,
+      curWaterKm2: satMetrics?.curWaterKm2 ?? null,
+      newExpansionKm2: satMetrics?.newExpansionKm2 ?? null,
+      deltaAreaKm2: satMetrics?.deltaAreaKm2 ?? null,
+      deltaAreaPct: satMetrics?.deltaAreaPct ?? null,
+    });
+  }, [
+    onSatelliteTelemetryChange,
+    satSensorMode,
+    s2Scenes,
+    activeMndwiThreshold,
+    activeSarDbThreshold,
+    satMetrics,
+  ]);
 
   // Update vector boundaries, buffer, transect line, and housing polygons
   useEffect(() => {
@@ -899,9 +1018,11 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
         east = e;
       }
 
-      // Clamp to max ~0.07° around center so each request is fast & dense
-      const midLat = (south + north) / 2;
-      const midLon = (west + east) / 2;
+      // Clamp to max ~0.07° around center; when zoomed out across a huge district (e.g. Concepción),
+      // anchor the initial/wide query on the main city (district.lat/lon) instead of empty rural midpoints.
+      const wideSpan = north - south > 0.22 || east - west > 0.22;
+      const midLat = isInitialDistrictLoad || wideSpan ? district.lat : (south + north) / 2;
+      const midLon = isInitialDistrictLoad || wideSpan ? district.lon : (west + east) / 2;
       const halfLat = Math.min(0.035, Math.max(0.012, (north - south) / 2));
       const halfLon = Math.min(0.035, Math.max(0.012, (east - west) / 2));
       const qSouth = Number((midLat - halfLat).toFixed(3));
@@ -940,6 +1061,8 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
       importedBuildings.length,
       activeBbox,
       district.id,
+      district.lat,
+      district.lon,
       fetchBoxBuildings,
     ]
   );
@@ -1778,7 +1901,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
                 ? 'bg-sky-700 text-white border-sky-700'
                 : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
             }`}
-            title="Capa satelital Sentinel-2 L2A: flujo normal de noviembre (azul) vs agua actual (celeste claro)"
+            title="Capa satelital Sentinel-2 MNDWI / Sentinel-1 SAR: flujo base (-12m) vs agua actual"
           >
             <Droplets className="w-3 h-3" aria-hidden="true" />
             Agua Satelital
@@ -1832,62 +1955,254 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
       </div>
 
       {showSatelliteWater && (
-        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 border-b border-sky-200 bg-sky-50/70 text-[11px]">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-700">
-            <span className="font-semibold text-sky-950">
-              Copernicus Sentinel-2 L2A (Máscara hídrica SCL):
-            </span>
-            {s2ScenesLoading ? (
-              <span className="font-mono text-slate-500">
-                Buscando escenas limpias de noviembre y actuales...
-              </span>
-            ) : s2Scenes ? (
-              <span className="font-mono tabular-nums flex flex-wrap items-center gap-x-3 gap-y-0.5">
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 inline-block rounded-xs bg-[#1d4ed8] border border-blue-950" />
-                  Flujo normal (Nov):{' '}
-                  {s2Scenes.novemberDate ?? 'Sin escena'}
-                  {s2Scenes.novemberCloudPct !== null
-                    ? ` (${s2Scenes.novemberCloudPct}% nubes)`
-                    : ''}
+        <div className="px-4 py-2.5 border-b border-sky-200 bg-sky-50/70 text-[11px] space-y-2">
+          {/* Row 1: Sensor mode + Scene dates + View mode + CSV export */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-0.5 p-0.5 bg-white rounded border border-sky-200 shrink-0">
+                {(
+                  [
+                    {id: 's2-mndwi', label: 'S2 MNDWI'},
+                    {id: 's1-sar', label: 'S1 SAR'},
+                    {id: 'fusion', label: 'Fusión S1+S2'},
+                  ] as const
+                ).map((mode) => (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    onClick={() => setSatSensorMode(mode.id)}
+                    className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      satSensorMode === mode.id
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-700 hover:bg-sky-50'
+                    }`}
+                  >
+                    {mode.label}
+                  </button>
+                ))}
+              </div>
+
+              {s2ScenesLoading ? (
+                <span className="font-mono text-slate-500">
+                  Buscando escenas Sentinel-2 / Sentinel-1 (-12m vs actual)...
                 </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 inline-block rounded-xs bg-[#67e8f9] border border-cyan-700" />
-                  Agua actual:{' '}
-                  {s2Scenes.currentDate ?? 'Sin escena'}
-                  {s2Scenes.currentCloudPct !== null
-                    ? ` (${s2Scenes.currentCloudPct}% nubes)`
-                    : ''}
+              ) : s2Scenes ? (
+                <span className="font-mono tabular-nums flex flex-wrap items-center gap-x-3 gap-y-0.5 text-slate-700">
+                  {satSensorMode !== 's1-sar' && (
+                    <>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="w-2.5 h-2.5 inline-block rounded-xs bg-[#1d4ed8] border border-blue-950" />
+                        S2 Base (-12m):{' '}
+                        {s2Scenes.baselineDate ?? s2Scenes.novemberDate ?? 'S/E'}
+                        {(s2Scenes.baselineCloudPct ?? s2Scenes.novemberCloudPct) !== null
+                          ? ` (${s2Scenes.baselineCloudPct ?? s2Scenes.novemberCloudPct}% nubes)`
+                          : ''}
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="w-2.5 h-2.5 inline-block rounded-xs bg-[#67e8f9] border border-cyan-700" />
+                        S2 Actual: {s2Scenes.currentDate ?? 'S/E'}
+                        {s2Scenes.currentCloudPct !== null
+                          ? ` (${s2Scenes.currentCloudPct}% nubes)`
+                          : ''}
+                      </span>
+                    </>
+                  )}
+                  {satSensorMode !== 's2-mndwi' && (
+                    <span className="inline-flex items-center gap-1 text-sky-900">
+                      SAR S1 Base: {s2Scenes.s1BaselineDate ?? 'S/E'} · Actual:{' '}
+                      {s2Scenes.s1CurrentDate ?? 'S/E'}
+                    </span>
+                  )}
                 </span>
-              </span>
-            ) : (
-              <span className="font-mono text-slate-500">
-                Escenas Sentinel-2 no disponibles temporalmente para este sector
-              </span>
-            )}
+              ) : (
+                <span className="font-mono text-slate-500">
+                  Escenas satelitales no disponibles temporalmente para este sector
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <div className="flex items-center gap-1 p-0.5 bg-white rounded border border-sky-200">
+                {(
+                  [
+                    {id: 'both', label: 'Base + Actual'},
+                    {id: 'november', label: 'Solo Base (-12m)'},
+                    {id: 'current', label: 'Solo Actual'},
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setSatWaterMode(opt.id)}
+                    className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      satWaterMode === opt.id
+                        ? 'bg-sky-700 text-white'
+                        : 'text-slate-700 hover:bg-sky-50'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              {onExportSatelliteCsv && (
+                <button
+                  type="button"
+                  onClick={onExportSatelliteCsv}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 cursor-pointer whitespace-nowrap"
+                  title="Descargar CSV con metadatos satelitales, umbrales y áreas"
+                >
+                  <Download className="w-3 h-3" aria-hidden="true" />
+                  CSV Satelital
+                </button>
+              )}
+            </div>
           </div>
 
-          <div className="flex items-center gap-1 p-0.5 bg-white rounded border border-sky-200 shrink-0">
-            {(
-              [
-                {id: 'both', label: 'Nov + Actual'},
-                {id: 'november', label: 'Solo Nov (Azul)'},
-                {id: 'current', label: 'Solo Actual (Celeste)'},
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setSatWaterMode(opt.id)}
-                className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                  satWaterMode === opt.id
-                    ? 'bg-sky-700 text-white'
-                    : 'text-slate-700 hover:bg-sky-50'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
+          {/* Row 2: Configurable MNDWI / SAR VV sliders + Mercator pixel integration stats */}
+          <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-2 pt-1.5 border-t border-sky-200/70">
+            <div className="flex flex-wrap items-center gap-4">
+              {satSensorMode !== 's1-sar' && (
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor="map-mndwi-slider"
+                    className="text-slate-700 whitespace-nowrap"
+                  >
+                    Umbral MNDWI:{' '}
+                    <strong className="font-mono tabular-nums text-slate-900">
+                      {activeMndwiThreshold >= 0 ? '+' : ''}
+                      {activeMndwiThreshold.toFixed(2)}
+                    </strong>
+                  </label>
+                  <input
+                    id="map-mndwi-slider"
+                    type="range"
+                    min="-0.20"
+                    max="0.30"
+                    step="0.02"
+                    value={activeMndwiThreshold}
+                    onChange={(e) =>
+                      setActiveMndwiThreshold(parseFloat(e.target.value))
+                    }
+                    className="w-24 accent-sky-700 cursor-pointer"
+                  />
+                </div>
+              )}
+
+              {satSensorMode !== 's2-mndwi' && (
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor="map-sar-slider"
+                    className="text-slate-700 whitespace-nowrap"
+                  >
+                    Umbral SAR VV:{' '}
+                    <strong className="font-mono tabular-nums text-slate-900">
+                      {activeSarDbThreshold.toFixed(1)} dB
+                    </strong>
+                  </label>
+                  <input
+                    id="map-sar-slider"
+                    type="range"
+                    min="-20.0"
+                    max="-12.0"
+                    step="0.5"
+                    value={activeSarDbThreshold}
+                    onChange={(e) =>
+                      setActiveSarDbThreshold(parseFloat(e.target.value))
+                    }
+                    className="w-24 accent-sky-700 cursor-pointer"
+                  />
+                </div>
+              )}
+            </div>
+
+            {satMetrics && satMetrics.tilesSampled > 0 && (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono tabular-nums text-slate-800">
+                <span>
+                  Cob. válida Base:{' '}
+                  <strong>
+                    {satMetrics.baseValidPct !== null
+                      ? `${satMetrics.baseValidPct}%`
+                      : 'S/D'}
+                  </strong>{' '}
+                  · Actual:{' '}
+                  <strong>
+                    {satMetrics.curValidPct !== null
+                      ? `${satMetrics.curValidPct}%`
+                      : 'S/D'}
+                  </strong>{' '}
+                  · Comparable:{' '}
+                  <strong>
+                    {satMetrics.comparablePct !== null
+                      ? `${satMetrics.comparablePct}%`
+                      : 'S/D'}
+                  </strong>
+                </span>
+
+                {satMetrics.lowCoverageWarning && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-sans font-semibold">
+                    <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
+                    Cobertura &lt; 85%
+                  </span>
+                )}
+
+                <span>
+                  Agua base:{' '}
+                  <strong>
+                    {satMetrics.baseWaterKm2 !== null
+                      ? `${satMetrics.baseWaterKm2.toFixed(2)} km²`
+                      : 'S/D'}
+                  </strong>
+                </span>
+                <span>
+                  Agua actual:{' '}
+                  <strong>
+                    {satMetrics.curWaterKm2 !== null
+                      ? `${satMetrics.curWaterKm2.toFixed(2)} km²`
+                      : 'S/D'}
+                  </strong>
+                </span>
+                <span className="text-sky-900">
+                  Expansión:{' '}
+                  <strong>
+                    +
+                    {satMetrics.newExpansionKm2 !== null
+                      ? satMetrics.newExpansionKm2.toFixed(2)
+                      : '0.00'}{' '}
+                    km²
+                  </strong>
+                </span>
+                <span
+                  className={
+                    (satMetrics.deltaAreaKm2 ?? 0) > 0
+                      ? 'text-red-800'
+                      : (satMetrics.deltaAreaKm2 ?? 0) < 0
+                        ? 'text-emerald-800'
+                        : 'text-slate-800'
+                  }
+                >
+                  Δ Área inundada:{' '}
+                  <strong>
+                    {satMetrics.deltaAreaKm2 !== null
+                      ? `${satMetrics.deltaAreaKm2 >= 0 ? '+' : ''}${satMetrics.deltaAreaKm2.toFixed(2)} km²`
+                      : 'S/D'}
+                    {satMetrics.deltaAreaPct !== null
+                      ? ` (${satMetrics.deltaAreaPct >= 0 ? '+' : ''}${satMetrics.deltaAreaPct.toFixed(1)}%)`
+                      : ''}
+                  </strong>
+                </span>
+
+                {liveHydro?.dmhStation && liveHydro.dmhVariationCm != null && (
+                  <span className="text-slate-700 border-l border-sky-200 pl-2">
+                    DMH 24h ({liveHydro.dmhStation}):{' '}
+                    <strong>
+                      {liveHydro.dmhVariationCm >= 0 ? '+' : ''}
+                      {liveHydro.dmhVariationCm} cm
+                    </strong>
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1932,14 +2247,14 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
                       ? '-translate-x-[88%]'
                       : '-translate-x-1/2';
 
-                const sarStatus =
+                const topoRiskAssessment =
                   clickedInspection.risk.level === 'Crítico'
                     ? 'Lámina de agua / anegamiento probable en cota baja'
                     : clickedInspection.risk.level === 'Alto'
                       ? 'Franja de desborde en crecida extraordinaria'
                       : clickedInspection.risk.level === 'Moderado'
                         ? 'Escorrentía urbana sin desborde directo'
-                        : 'Terreno seco · fuera de lámina de crecida';
+                        : 'Terreno seco · fuera de lámina de desborde topográfico';
 
                 return (
                   <div
@@ -2040,7 +2355,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
                       <div className="border border-slate-200 rounded px-2.5 py-1.5 bg-slate-50">
                         <div className="flex items-baseline justify-between gap-2">
                           <span className="font-semibold text-slate-800">
-                            Índice de Riesgo (IRI)
+                            Riesgo Topográfico (SRTM + IRI)
                           </span>
                           <span
                             className="font-mono font-bold"
@@ -2051,7 +2366,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
                           </span>
                         </div>
                         <div className="text-[10px] text-slate-600 mt-0.5">
-                          {sarStatus}
+                          {topoRiskAssessment}
                         </div>
                       </div>
 
@@ -2149,7 +2464,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
                   {(satWaterMode === 'both' || satWaterMode === 'november') && (
                     <span className="inline-flex items-center gap-1.5 font-medium text-blue-800">
                       <span className="w-2.5 h-2.5 inline-block bg-[#1d4ed8] border border-blue-950" />
-                      Flujo normal (Nov)
+                      Flujo base (-12m)
                     </span>
                   )}
                   {(satWaterMode === 'both' || satWaterMode === 'current') && (
